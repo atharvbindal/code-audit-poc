@@ -1,0 +1,28 @@
+# Supported: Python 3.11, 3.12, 3.13 (64-bit).
+# Exact tested versions are in requirements.lock; install with:
+#   python -m pip install -r requirements.txt -c requirements.lock
+# (start_ui.cmd does this for you.)
+
+# Agent and model client
+langchain>=1.0,<2
+langchain-core>=1.0,<2
+langchain-openai>=1.0,<2
+langgraph>=1.0,<2
+openai>=1.0,<4
+pydantic>=2.7,<3
+
+# Scanners
+semgrep>=1.80.0
+lizard>=1.17.0
+ruff>=0.5.0
+cppcheck>=1.5.0
+pyyaml>=6.0
+
+# MCP (scanner server/client and REA)
+mcp>=1.29.0,<2
+
+# Web UI
+starlette>=0.40
+uvicorn>=0.30
+sse-starlette>=2.0
+python-multipart>=0.0.9

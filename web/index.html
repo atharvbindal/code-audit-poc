@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code Audit Agent</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3 5 7v8c0 7 4.7 12.4 11 14 6.3-1.6 11-7 11-14V7z' fill='%234f6bed'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 5 7v8c0 7 4.7 12.4 11 14 6.3-1.6 11-7 11-14V7z"/><path class="tick" d="m11 16 3.5 3.5L21 13"/></svg>
+        <div>
+          <div class="brand-name">Code Audit Agent</div>
+          <div class="brand-sub">Detection only</div>
+        </div>
+      </div>
+      <button class="btn btn-primary new-chat" id="newChat" type="button">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>
+        New analysis
+      </button>
+      <button class="btn btn-ghost tools-nav" id="toolsBtn" type="button" title="What the agent can run">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.3 3.2a3.6 3.6 0 0 0-4.6 4.6L3.4 12a1.6 1.6 0 1 0 2.3 2.3L10 10a3.6 3.6 0 0 0 4.6-4.6l-2 2-2-.6-.6-2z"/></svg>
+        Available tools
+      </button>
+      <div class="sidebar-label">History</div>
+      <nav class="conversation-list" id="conversationList" aria-label="Conversations"></nav>
+      <div class="sidebar-footer">
+        <button class="model-line" id="modelLine" type="button" title="Model settings">Model: loading</button>
+        <button class="icon-btn" id="settingsBtn" type="button" title="Model settings" aria-label="Model settings">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6"/><path d="M10 1.8v2.4M10 15.8v2.4M1.8 10h2.4M15.8 10h2.4M4.2 4.2l1.7 1.7M14.1 14.1l1.7 1.7M4.2 15.8l1.7-1.7M14.1 5.9l1.7-1.7"/></svg>
+        </button>
+        <button class="icon-btn" id="themeToggle" type="button" title="Toggle theme" aria-label="Toggle theme">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M4.7 15.3l1.4-1.4M13.9 6.1l1.4-1.4"/><circle cx="10" cy="10" r="3.2"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="stale-banner hidden" id="staleBanner" role="alert"></div>
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menuToggle" type="button" aria-label="Show history">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+        </button>
+        <div class="segmented view-tabs" id="viewTabs" role="tablist" aria-label="View">
+          <button type="button" role="tab" data-view="chat" aria-checked="true">Chat</button>
+          <button type="button" role="tab" data-view="architecture" aria-checked="false">Architecture</button>
+          <button type="button" role="tab" data-view="prompts" aria-checked="false">Prompts</button>
+        </div>
+        <div class="target-chip hidden" id="targetChip"></div>
+        <div class="topbar-spacer"></div>
+        <div class="context-meter hidden" id="contextMeter"></div>
+        <button class="icon-btn" id="toolsTopBtn" type="button" title="Available tools" aria-label="Available tools"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.3 3.2a3.6 3.6 0 0 0-4.6 4.6L3.4 12a1.6 1.6 0 1 0 2.3 2.3L10 10a3.6 3.6 0 0 0 4.6-4.6l-2 2-2-.6-.6-2z"/></svg></button>
+        <button class="btn btn-ghost hidden" id="exportBtn" type="button" title="Download this conversation as an HTML file">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v10m0 0-4-4m4 4 4-4M4 16h12"/></svg>
+          Export HTML
+        </button>
+      </header>
+
+      <section class="thread" id="thread" aria-live="polite">
+        <div class="welcome" id="welcome">
+          <h1>Scan code for security issues</h1>
+          <p class="lead">Pick a target, then ask the agent to analyze it. It runs local scanners (Semgrep, Ruff, Lizard, Cppcheck) and explains only what they report.</p>
+          <p class="lead-link"><button type="button" class="link-btn" id="toolsLink">See every tool you can ask for, with example prompts</button></p>
+
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose a file to analyze">
+            <input type="file" id="fileInput" hidden>
+            <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 31V13m0 0-7 7m7-7 7 7"/><path d="M10 30v6a3 3 0 0 0 3 3h22a3 3 0 0 0 3-3v-6"/></svg>
+            <div class="dz-title">Drop a source file here, or <span class="link">browse</span></div>
+            <div class="dz-sub" id="dzSub">Supported: .py .js .ts .go .java .c .cpp .cs .rb</div>
+          </div>
+
+          <details class="path-option">
+            <summary>Or scan a whole project folder (or a binary for REA) by local path</summary>
+            <form class="path-form" id="pathForm">
+              <input type="text" id="pathInput" placeholder="C:\path\to\file-or-folder" autocomplete="off" spellcheck="false">
+              <button class="btn" type="submit">Use path</button>
+            </form>
+          </details>
+
+          <div class="selected-target hidden" id="selectedTarget"></div>
+
+          <div class="backend-picker" role="radiogroup" aria-label="Analysis backend">
+            <span class="picker-label">Backend</span>
+            <div class="segmented" id="backendPicker">
+              <button type="button" role="radio" data-backend="static" aria-checked="true" title="Local static scanners">Static scanners</button>
+              <button type="button" role="radio" data-backend="rea" aria-checked="false" title="REA reverse-engineering inspection">REA</button>
+              <button type="button" role="radio" data-backend="combined" aria-checked="false" title="Scanners and REA together">Combined</button>
+            </div>
+          </div>
+          <div class="notice hidden" id="setupNotice"></div>
+
+          <div class="suggestions" id="suggestions">
+            <button type="button" class="suggestion" data-prompt="Run a full security analysis and explain the results.">Full security analysis</button>
+            <button type="button" class="suggestion" data-prompt="Check this file for hardcoded secrets and credentials.">Hardcoded secrets</button>
+            <button type="button" class="suggestion" data-prompt="Run an OWASP Top 10 scan and summarize the findings by category.">OWASP Top 10</button>
+            <button type="button" class="suggestion" data-prompt="Measure function complexity and list the hardest functions to maintain.">Complexity report</button>
+          </div>
+        </div>
+        <div class="messages" id="messages"></div>
+      </section>
+
+      <section class="arch-view hidden" id="promptsView" aria-label="Prompts">
+        <div class="arch-inner">
+          <div class="arch-top">
+            <div>
+              <h1>Prompts</h1>
+              <p class="lead">Exactly what the agent sends to the model: the system prompt, each tool's definition, and how this run flows.</p>
+            </div>
+            <div class="arch-actions">
+              <button class="btn" type="button" id="promptsRefresh">Refresh</button>
+            </div>
+          </div>
+          <div class="pipeline-meta" id="promptsMeta"></div>
+          <div class="segmented pipeline-tabs" id="promptsTabs" role="tablist">
+            <button type="button" role="tab" data-tab="prompt" aria-checked="true">System prompt</button>
+            <button type="button" role="tab" data-tab="tools" aria-checked="false">Tools the model sees</button>
+            <button type="button" role="tab" data-tab="flow" aria-checked="false">This run's pipeline</button>
+            <button type="button" role="tab" data-tab="trace" aria-checked="false">Run trace</button>
+          </div>
+          <div class="pipeline-body" id="promptsBody"></div>
+        </div>
+      </section>
+
+      <section class="arch-view hidden" id="archView" aria-label="Architecture">
+        <div class="arch-inner">
+          <div class="arch-top">
+            <div>
+              <h1>Architecture</h1>
+              <p class="lead">How a request travels through the system, top to bottom. Click any box to expand it. Status dots are live for this PC.</p>
+            </div>
+            <div class="arch-actions">
+              <button class="btn" type="button" id="archExpand">Expand all</button>
+              <button class="btn" type="button" id="archCollapse">Collapse all</button>
+            </div>
+          </div>
+          <div class="arch-legend" id="archLegend"></div>
+          <div class="arch-diagram" id="archDiagram"><div class="tools-loading">Loading...</div></div>
+        </div>
+      </section>
+
+      <footer class="composer-wrap">
+        <form class="composer" id="composer">
+          <textarea id="input" rows="1" placeholder="Choose a target to start" disabled aria-label="Message"></textarea>
+          <button class="send-btn" id="sendBtn" type="submit" disabled aria-label="Send">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4m0 0-5 5m5-5 5 5"/></svg>
+          </button>
+          <button class="send-btn stop hidden" id="stopBtn" type="button" aria-label="Stop">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/></svg>
+          </button>
+        </form>
+        <div class="composer-hint">Enter to send, Shift+Enter for a new line. Reports are detection only and can contain false positives.</div>
+      </footer>
+    </main>
+  </div>
+  <dialog class="settings-dialog tools-dialog" id="toolsDialog" aria-labelledby="toolsTitle">
+    <div class="settings-form">
+      <header class="settings-head">
+        <h2 id="toolsTitle">Available tools</h2>
+        <button class="icon-btn" type="button" id="toolsClose" aria-label="Close">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5 5 15"/></svg>
+        </button>
+      </header>
+      <p class="settings-intro">Ask in plain words and the agent picks the right tool, or name one directly ("run Cppcheck on lib/"). Click an example to put it in the message box.</p>
+      <div class="tools-target hidden" id="toolsTarget"></div>
+      <div class="tools-list" id="toolsList"><div class="tools-loading">Loading tools...</div></div>
+    </div>
+  </dialog>
+  <dialog class="settings-dialog" id="settingsDialog" aria-labelledby="settingsTitle">
+    <form method="dialog" class="settings-form" id="settingsForm" autocomplete="off">
+      <header class="settings-head">
+        <h2 id="settingsTitle">Model settings</h2>
+        <button class="icon-btn" type="button" id="settingsClose" aria-label="Close">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5 5 15"/></svg>
+        </button>
+      </header>
+      <p class="settings-intro">Use any OpenAI-compatible API. The model must support tool (function) calling.</p>
+
+      <label class="field">
+        <span class="field-label">Provider</span>
+        <select id="providerSelect"></select>
+      </label>
+      <label class="field">
+        <span class="field-label">Base URL</span>
+        <input type="url" id="baseUrlInput" placeholder="https://api.openai.com/v1" spellcheck="false" required>
+      </label>
+      <label class="field">
+        <span class="field-label">Model</span>
+        <input type="text" id="modelInput" placeholder="model name" spellcheck="false" required>
+        <span class="field-hint" id="modelHint"></span>
+      </label>
+      <div class="field">
+        <label class="field-label" for="apiKeyInput">API key</label>
+        <div class="key-row">
+          <input type="password" id="apiKeyInput" placeholder="sk-..." spellcheck="false" autocomplete="new-password">
+          <button class="btn" type="button" id="toggleKey" aria-pressed="false">Show</button>
+        </div>
+        <span class="field-hint" id="keyHint"></span>
+        <label class="checkbox hidden" id="clearKeyRow"><input type="checkbox" id="clearKey"> Remove the saved key</label>
+      </div>
+
+      <div class="test-result hidden" id="testResult" role="status"></div>
+      <p class="settings-note">Saved to <code>openai_config.txt</code> in the project folder, in plain text. Keep that file private.</p>
+
+      <footer class="settings-actions">
+        <button class="btn" type="button" id="testSettings">Test connection</button>
+        <span class="topbar-spacer"></span>
+        <button class="btn btn-ghost" type="button" id="settingsCancel">Cancel</button>
+        <button class="btn btn-primary" type="submit" id="saveSettings">Save</button>
+      </footer>
+    </form>
+  </dialog>
+  <div class="toast hidden" id="toast" role="status"></div>
+  <script src="/static/markdown.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

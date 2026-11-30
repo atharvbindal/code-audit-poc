@@ -1,0 +1,16 @@
+.venv/
+.rea-runtime/
+.ruff_cache/
+.pytest_cache/
+__pycache__/
+*.pyc
+deepseek_api_key.txt
+openai_config.txt
+log/
+uploads/
+rea_engines.txt
+.rea-engines/
+/*-backup_*/
+/crackme-test/
+/practice_result.txt
+/semgrep-rules/

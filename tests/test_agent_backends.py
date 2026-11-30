@@ -1,0 +1,182 @@
+import io
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import asynccontextmanager, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from langchain.agents import create_agent
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.tools import tool
+from mcp.types import CallToolResult, TextContent
+from test_rea_backend import definition
+
+import agent
+import rea_backend
+from rea_backend import ReaBackend
+
+
+class ScriptedModel(BaseChatModel):
+    replies: list
+    position: int = 0
+
+    @property
+    def _llm_type(self):
+        return "offline-integration-fixture"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        reply = self.replies[self.position]
+        self.position += 1
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+class CliTests(unittest.TestCase):
+    def test_default_and_explicit_backends(self):
+        for backend in (None, "static", "rea", "combined"):
+            argv = ["agent.py", "--file", "example.py"]
+            if backend:
+                argv.extend(["--backend", backend])
+            with patch.object(sys, "argv", argv):
+                self.assertEqual(agent.parse_arguments().backend, backend or "static")
+
+    def test_source_binary_directory_and_missing_target_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.py"
+            source.write_text("print(1)", encoding="utf-8")
+            binary = root / "app.exe"
+            binary.write_bytes(b"MZ")
+            self.assertEqual(agent.validate_target_file(str(source)), source)
+            with self.assertRaises(ValueError):
+                agent.validate_target_file(str(binary))
+            self.assertEqual(agent.validate_target_file(str(root)), root)  # project folders are scanned whole
+            for backend in ("rea", "combined"):
+                self.assertEqual(agent.validate_target_file(str(binary), backend), binary)
+                self.assertEqual(agent.validate_target_file(str(root), backend), root)
+            with self.assertRaises(ValueError):
+                agent.validate_target_file(str(root / "missing.exe"), "rea")
+
+
+class StreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_registered_scanners_run_in_async_static_mode(self):
+        from registry import register_tools, select_tools, validate_registry
+        from tools import ALL_TOOLS
+
+        validate_registry(ALL_TOOLS)
+        specs = select_tools(register_tools(ALL_TOOLS), "python")
+        model = ScriptedModel(replies=[
+            AIMessage(content="", tool_calls=[
+                {"name": "run_ruff", "args": {}, "id": "ruff"},
+                {"name": "run_lizard", "args": {}, "id": "lizard"},
+            ]),
+            AIMessage(content="Both scanner observations received."),
+        ])
+
+        def build(cfg, selected, prompt, provider_tools=()):
+            return create_agent(model=model, tools=[spec.tool for spec in selected], system_prompt=prompt)
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "example.py"
+            target.write_text("def example(value):\n    return value + 1\n", encoding="utf-8")
+            invoke_config = {"configurable": {"target_file": str(target), "auto_approve": True}, "recursion_limit": 8}
+            scripts_path = str(Path(sys.executable).parent)
+            with patch.dict(os.environ, {"PATH": scripts_path + os.pathsep + os.environ.get("PATH", "")}), patch.object(agent, "build_agent_executor", build), redirect_stdout(io.StringIO()):
+                result, _ = await agent.stream_analysis({}, specs, "Inspect only.", "Analyze.", invoke_config, "static")
+        observations = [message.content for message in result["messages"] if message.type == "tool"]
+        self.assertEqual(len(observations), 2)
+        self.assertTrue(any("Ruff" in content for content in observations))
+        self.assertTrue(any("Lizard" in content for content in observations))
+        self.assertTrue(all("Do not retry" not in content for content in observations), observations)
+
+    async def test_rea_discovery_invocation_and_session_lifetime_through_langchain(self):
+        state = {"open": False, "calls": 0}
+
+        class Session:
+            async def call_tool(self, name, arguments):
+                self_open = state["open"]
+                if not self_open:
+                    raise AssertionError("REA session closed before tool execution")
+                state["calls"] += 1
+                return CallToolResult(content=[TextContent(type="text", text="Observed import: KERNEL32.dll")])
+
+        backend = ReaBackend(Session(), [definition("inspect_pe_imports")], {"inspect_pe_imports": {"mutatesSession"}})
+
+        @asynccontextmanager
+        async def connect():
+            state["open"] = True
+            try:
+                yield backend
+            finally:
+                state["open"] = False
+
+        model = ScriptedModel(replies=[
+            AIMessage(content="", tool_calls=[{"name": "rea_list_tools", "args": {"query": "pe imports"}, "id": "find"}]),
+            AIMessage(content="", tool_calls=[{"name": "rea_call_tool", "args": {"name": "inspect_pe_imports", "arguments": {"path": "sample.exe"}}, "id": "inspect"}]),
+            AIMessage(content="REA observed KERNEL32.dll; no vulnerability claim established."),
+        ])
+
+        def build(cfg, specs, prompt, provider_tools=()):
+            self.assertEqual(specs, [])
+            return create_agent(model=model, tools=list(provider_tools), system_prompt=prompt)
+
+        with patch.object(rea_backend, "connect_rea", connect), patch.object(agent, "build_agent_executor", build), redirect_stdout(io.StringIO()):
+            result, context = await agent.stream_analysis({}, [], "Inspect only.", "Analyze target.", {"recursion_limit": 16}, "rea")
+        self.assertEqual(state["calls"], 1)
+        self.assertFalse(state["open"])
+        self.assertIn("KERNEL32.dll", result["messages"][-1].content)
+        self.assertEqual(len(context), 5)
+
+    async def test_static_backend_runs_sync_scanner_without_connecting_rea(self):
+        state = {"scanner_calls": 0}
+
+        @tool
+        def sample_scanner() -> str:
+            """Return a fixture scanner observation."""
+            state["scanner_calls"] += 1
+            return "No findings."
+
+        model = ScriptedModel(replies=[
+            AIMessage(content="", tool_calls=[{"name": "sample_scanner", "args": {}, "id": "scan"}]),
+            AIMessage(content="Scanner reported no findings."),
+        ])
+
+        def build(cfg, specs, prompt, provider_tools=()):
+            self.assertEqual(provider_tools, [])
+            return create_agent(model=model, tools=[spec.tool for spec in specs], system_prompt=prompt)
+
+        with patch.object(rea_backend, "connect_rea", side_effect=AssertionError("static mode started REA")), patch.object(agent, "build_agent_executor", build), redirect_stdout(io.StringIO()):
+            result, _ = await agent.stream_analysis({}, [SimpleNamespace(tool=sample_scanner)], "Inspect only.", "Analyze.", {"recursion_limit": 8}, "static")
+        self.assertEqual(state["scanner_calls"], 1)
+        self.assertEqual(result["messages"][-1].content, "Scanner reported no findings.")
+
+    async def test_provider_closes_when_agent_fails_and_combined_gets_both(self):
+        state = {"closed": False}
+
+        @asynccontextmanager
+        async def connect():
+            try:
+                yield SimpleNamespace(definitions={"inspect": None}, langchain_tools=lambda target=None: ["rea-tool"])
+            finally:
+                state["closed"] = True
+
+        def build(cfg, specs, prompt, provider_tools=()):
+            self.assertEqual(specs, ["scanner"])
+            self.assertEqual(provider_tools, ["rea-tool"])
+            raise RuntimeError("model failed")
+
+        with patch.object(rea_backend, "connect_rea", connect), patch.object(agent, "build_agent_executor", build), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "model failed"):
+                await agent.stream_analysis({}, ["scanner"], "", "", {}, "combined")
+        self.assertTrue(state["closed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
