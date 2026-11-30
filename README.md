@@ -51,7 +51,7 @@ The tests use Python's standard-library `unittest` module.
 
 The local Semgrep, Lizard, and Ruff commands are installed by the corresponding requirement lines. Ruff security rules are selected for Python files.
 
-Configure the model in the web UI (**Settings**, the gear in the sidebar), or create `openai_config.txt` in this project directory:
+Open **Model settings** with the sliders button in the web UI sidebar. You can also configure the model in `openai_config.txt` in this project directory.
 
 ```text
 BASE_URL=https://api.openai.com/v1
