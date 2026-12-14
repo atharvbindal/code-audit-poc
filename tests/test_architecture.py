@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def build():
-    return architecture.build(max_tool_rounds=12, approval_timeout=300, rea_installed=True)
+    return architecture.build(approval_timeout=300, rea_installed=True)
 
 
 def nodes(data):
@@ -46,14 +46,14 @@ class ArchitectureTests(unittest.TestCase):
         states = {child["title"]: child["status"]["state"] for child in scanners["children"]}
         self.assertEqual(states["Cppcheck"], "missing")
         self.assertEqual(states["Semgrep"], "ok")
-        rea = nodes(architecture.build(max_tool_rounds=12, approval_timeout=300, rea_installed=False))["rea"]
+        rea = nodes(architecture.build(approval_timeout=300, rea_installed=False))["rea"]
         self.assertIn("setup_rea.ps1", rea["status"]["text"])
         self.assertEqual([child["title"] for child in rea["children"]], ["Ghidra", "JADX", "IDA Pro", "Rizin"])
 
     def test_endpoint(self):
         client = TestClient(web_app.app, base_url="http://127.0.0.1:8765")
         data = client.get("/api/architecture").json()
-        self.assertIn("12 tool rounds", " ".join(nodes(data)["loop"]["details"]))
+        self.assertIn("12 tool rounds per message with the scanners and 20 with REA", " ".join(nodes(data)["loop"]["details"]))
 
 
 if __name__ == "__main__":

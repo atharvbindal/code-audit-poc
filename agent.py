@@ -8,6 +8,7 @@ import json
 import re
 import sys
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 # Force UTF-8 on Windows consoles to prevent charmap/cp1252 emoji errors
@@ -18,9 +19,10 @@ if sys.platform == "win32":
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 from langchain.agents import create_agent
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 
+import context_handoff
 from detection import detect_language
 from model_config import client_api_key, load_model_config
 from registry import (
@@ -112,9 +114,13 @@ def parse_arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
+STATIC_TOOL_ROUNDS = 12
+REA_TOOL_ROUNDS = 20  # reverse engineering needs more steps (open, search, xrefs, decompile, ...)
+
+
 def tool_round_budget(requested: int | None, backend: str) -> int:
-    """Tool rounds per message: what was asked for, else 12 for scanners and 20 when REA is involved."""
-    return requested or (12 if backend == "static" else 20)
+    """Tool rounds per message, for the CLI, the web UI and the views that describe them."""
+    return requested or (STATIC_TOOL_ROUNDS if backend == "static" else REA_TOOL_ROUNDS)
 
 
 def validate_target_file(file_argument: str, backend: str = "static") -> Path:
@@ -131,21 +137,25 @@ def validate_target_file(file_argument: str, backend: str = "static") -> Path:
     return target_file
 
 
-def build_agent_executor(model_cfg: dict[str, str], specs, system_prompt: str, provider_tools=()):
-    """Create the OpenAI-compatible model and react agent."""
+def build_chat_model(model_cfg: dict[str, str]):
+    """The OpenAI-compatible chat model used for every turn."""
 
     from model_client import ProviderFieldChatOpenAI
 
     # Keeps provider tool-call fields such as Gemini thought signatures (see model_client.py).
-    llm = ProviderFieldChatOpenAI(
+    return ProviderFieldChatOpenAI(
         model=model_cfg["model"],
         api_key=client_api_key(model_cfg),
         base_url=model_cfg["base_url"],
         temperature=0.1,
     )
 
+
+def build_agent_executor(model_cfg: dict[str, str], specs, system_prompt: str, provider_tools=()):
+    """Create the OpenAI-compatible model and react agent."""
+
     return create_agent(
-        model=llm,
+        model=build_chat_model(model_cfg),
         tools=[spec.tool for spec in specs] + list(provider_tools),
         system_prompt=system_prompt,
     )
@@ -163,54 +173,116 @@ def estimate_context_size(system_prompt: str, messages) -> tuple[int, int]:
     return character_count, estimated_tokens
 
 
-async def stream_analysis(model_cfg, specs, system_prompt, user_prompt, invoke_config, backend):
-    """Keep provider sessions alive until all agent/tool streaming completes."""
-    streamed_messages = [HumanMessage(content=user_prompt)]
-    context_lines = []
+@dataclass
+class Turn:
+    """One user message's run: the messages it added and how it ended. run_turn fills it in."""
+    messages: list
+    rounds: int
+    completed: bool = False
+    cancelled: bool = False
+    error: BaseException | None = None
+
+    @property
+    def round_limit_hit(self) -> bool:
+        return isinstance(self.error, GraphRecursionError)
+
+    @property
+    def error_text(self) -> str:
+        if self.error is None:
+            return ""
+        return " ".join(str(self.error).split()) or self.error.__class__.__name__
+
+    @property
+    def stop_reason(self) -> str:
+        if self.cancelled:
+            return "it was stopped by the user."
+        if self.round_limit_hit:
+            return f"the tool-round limit ({self.rounds}) was reached."
+        return "an error occurred: " + self.error_text[:300]
+
+    @property
+    def tool_results(self) -> int:
+        return sum(1 for message in self.messages if getattr(message, "type", None) == "tool")
+
+    def history(self) -> tuple[list, dict | None]:
+        """Messages to keep for the next turn; an unfinished turn keeps its completed tool work plus a handoff note."""
+        if self.completed:
+            return list(self.messages), None
+        return context_handoff.handoff(self.messages, self.stop_reason)
+
+
+async def run_turn(turn: Turn, *, model_cfg, specs, system_prompt, history, invoke_config, backend, target):
+    """Run one message through the agent, shared by the CLI and the web UI.
+
+    Yields ("status", text), ("tools", provider_tools), ("token", text) and ("message", message) events; `turn`
+    records the messages and the outcome. Provider sessions stay open until streaming ends.
+    """
+    rea_failure = ""
     try:
         async with AsyncExitStack() as stack:
+            if specs:
+                yield "status", "Preparing scanners"
             invoke_config = await attach_scanner_backend(stack, specs, invoke_config)
             provider_tools = scanner_provider_tools(invoke_config)
             if backend != "static":
                 from rea_backend import connect_rea
 
-                rea = await stack.enter_async_context(connect_rea())
-                provider_tools += rea.langchain_tools((invoke_config.get("configurable") or {}).get("target_file"))
-                print(f"[REA] Connected: {len(rea.definitions)} inspection/session operations available.")
+                yield "status", "Starting REA"
+                rea = await stack.enter_async_context(connect_rea(target))
+                # Local catalog ranking only. The user's text is never passed to an MCP operation.
+                options = {**(invoke_config.get("configurable") or {}), "rea_goal": message_text(turn.messages[0])}
+                invoke_config = {**invoke_config, "configurable": options}
+                provider_tools += rea.langchain_tools()
+                yield "status", f"REA connected: {len(rea.definitions)} inspection operations"
+            yield "tools", provider_tools
             executor = build_agent_executor(model_cfg, specs, system_prompt, provider_tools)
-            async for update in executor.astream(
-                {"messages": [("user", user_prompt)]},
-                config=invoke_config,
-                stream_mode="updates",
-            ):
-                for node_update in update.values():
-                    if not isinstance(node_update, dict):
-                        continue
-                    new_messages = node_update.get("messages", [])
-                    if not isinstance(new_messages, list):
-                        continue
-                    for message in new_messages:
-                        streamed_messages.append(message)
-                        context_chars, context_tokens = estimate_context_size(system_prompt, streamed_messages)
-                        context_line = (
-                            f"[Context after output {len(streamed_messages)}: "
-                            f"{context_chars:,} characters, approximately "
-                            f"{context_tokens:,} tokens]"
-                        )
-                        context_lines.append(context_line)
-                        print(context_line)
+            async for mode, chunk in executor.astream({"messages": [*history, turn.messages[0]]}, config=invoke_config,
+                                                      stream_mode=["messages", "updates"]):
+                if mode == "messages":
+                    piece = chunk[0] if isinstance(chunk, tuple) else chunk
+                    text = message_text(piece) if isinstance(piece, AIMessageChunk) and not rea_failure else ""
+                    if text:
+                        yield "token", text
+                    continue
+                for node_update in (chunk or {}).values():
+                    for item in (node_update.get("messages") or []) if isinstance(node_update, dict) else []:
+                        if backend != "static" and isinstance(item, AIMessage) and not item.tool_calls:
+                            # Keep an unsupported answer from replacing a failed REA investigation.
+                            failure = rea_failure or rea_failure_report([*turn.messages, item], history)
+                            item = AIMessage(id=item.id, content=failure) if failure else item
+                        turn.messages.append(item)
+                        if backend != "static" and isinstance(item, ToolMessage):
+                            rea_failure = rea_failure_report(turn.messages, history)
+                        yield "message", item
+        turn.completed = True
+    except asyncio.CancelledError:
+        turn.cancelled = True
+        raise
     except Exception as exc:
-        if not any(getattr(message, "type", None) == "tool" for message in streamed_messages):
-            raise
-        from context_handoff import unwrap
+        turn.error = context_handoff.unwrap(exc)
 
-        reason = (
-            "Tool-round limit reached. Increase --max-tool-rounds for a longer run."
-            if isinstance(unwrap(exc), GraphRecursionError)
-            else " ".join(str(unwrap(exc)).split())[:500]
-        )
-        return {"messages": streamed_messages, "incomplete": True, "error": reason}, context_lines
-    return {"messages": streamed_messages}, context_lines
+
+async def stream_analysis(model_cfg, specs, system_prompt, user_prompt, invoke_config, backend):
+    """The CLI's run: print context growth per message and return the messages (partial ones on failure)."""
+    turn = Turn([HumanMessage(content=user_prompt)], rounds=(invoke_config.get("recursion_limit", 25) - 1) // 2)
+    context_lines = []
+    async for event, data in run_turn(turn, model_cfg=model_cfg, specs=specs, system_prompt=system_prompt, history=[],
+                                      invoke_config=invoke_config, backend=backend,
+                                      target=(invoke_config.get("configurable") or {}).get("target_file")):
+        if event == "status" and data.startswith("REA connected"):
+            print(f"[{data}]")
+        elif event == "message":
+            context_chars, context_tokens = estimate_context_size(system_prompt, turn.messages)
+            context_lines.append(f"[Context after output {len(turn.messages)}: {context_chars:,} characters, "
+                                 f"approximately {context_tokens:,} tokens]")
+            print(context_lines[-1])
+    if turn.error is None:
+        return {"messages": turn.messages}, context_lines
+    if not turn.tool_results:
+        raise turn.error
+    reason = ("Tool-round limit reached. Increase --max-tool-rounds for a longer run." if turn.round_limit_hit
+              else turn.error_text[:500])
+    return {"messages": turn.messages, "incomplete": True, "error": reason}, context_lines
 
 
 def scanner_specs_for(target: Path, backend: str):
@@ -290,21 +362,41 @@ def build_system_prompt(target: Path, backend: str, specs, repo_summary=None, *,
     return prompt, sections
 
 
-def model_tool_views(specs, target: Path, backend: str, *, provider_tools=None) -> list[dict]:
-    """Each tool exactly as the model receives it: name, description, and argument schema."""
+async def rea_catalog(target: Path) -> list:
+    """Get the same filtered definitions as execution. Close REA before any model request."""
+    from rea_backend import connect_rea
+
+    async with connect_rea(target) as rea:
+        return rea.langchain_tools()
+
+
+def preview_tools(specs, target: Path, backend: str, *, rea_tools=None) -> list:
+    """Build definitions for planning and preview without running the scanners."""
     tools = [spec.tool for spec in specs]
-    if provider_tools is not None:
-        tools += list(provider_tools)
-    if provider_tools is None and target.is_dir() and specs:
+    if target.is_dir() and specs:
         from types import SimpleNamespace
 
         from scanner_mcp_client import LIST_TOOL, ScannerBackend
 
         tools += ScannerBackend(None, target, Path("."), [SimpleNamespace(name=LIST_TOOL)]).langchain_tools()
-    if provider_tools is None and backend != "static":
-        from rea_backend import ReaBackend
+    if backend != "static":
+        if rea_tools is None:
+            # An offline preview can still describe the four generic helpers.
+            from rea_backend import ReaBackend
 
-        tools += ReaBackend(None, [], {}).langchain_tools(target)
+            rea_tools = ReaBackend(None, [], {}).langchain_tools()
+        tools += rea_tools
+    return tools
+
+
+def model_tool_views(specs, target: Path, backend: str, *, provider_tools=None, rea_tools=None) -> list[dict]:
+    tools = (preview_tools(specs, target, backend, rea_tools=rea_tools) if provider_tools is None
+             else [spec.tool for spec in specs] + list(provider_tools))
+    return tool_views(tools)
+
+
+def tool_views(tools) -> list[dict]:
+    """The names, descriptions and argument schemas bound to this model request."""
     views = []
     for tool in tools:
         schema = getattr(tool, "tool_call_schema", None)

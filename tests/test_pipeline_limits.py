@@ -45,15 +45,15 @@ class PartialStreamingTests(unittest.IsolatedAsyncioTestCase):
         state = {"closed": False}
 
         @asynccontextmanager
-        async def connect():
+        async def connect(target=None):
             try:
-                yield SimpleNamespace(definitions={"inspect": None}, langchain_tools=lambda target=None: [])
+                yield SimpleNamespace(definitions={"inspect": None}, langchain_tools=lambda: [])
             finally:
                 state["closed"] = True
 
         class Executor:
             async def astream(self, *args, **kwargs):
-                yield {"tools": {"messages": [ToolMessage(content="Observed imports.", name="rea_call_tool", tool_call_id="id")]}}
+                yield "updates", {"tools": {"messages": [ToolMessage(content="Observed imports.", name="rea_call_tool", tool_call_id="id")]}}
                 raise RuntimeError("Model connection interrupted")
 
         with patch.object(rea_backend, "connect_rea", connect), patch.object(agent, "build_agent_executor", return_value=Executor()), redirect_stdout(io.StringIO()):
@@ -63,6 +63,27 @@ class PartialStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Observed imports", agent.partial_report(result))
         self.assertTrue(state["closed"])
 
+    async def test_web_reports_event_consumer_failure_and_closes_provider(self):
+        closed = []
+
+        @asynccontextmanager
+        async def connect(target=None):
+            try:
+                yield SimpleNamespace(definitions={}, langchain_tools=lambda: [])
+            finally:
+                closed.append(True)
+
+        conversation = web_app.Conversation("fixture", "target", "rea", "fixture", 0)
+        events = []
+        with patch.dict(web_app.TARGETS, {"target": SimpleNamespace(path=Path(agent.__file__))}), \
+             patch.object(agent, "load_model_config", return_value={"model": "fixture"}), \
+             patch.object(agent, "model_tool_views", side_effect=ValueError("fixture schema failed")), \
+             patch.object(rea_backend, "connect_rea", connect):
+            await web_app._run_turn(conversation, "fixture", lambda kind, data: events.append((kind, data)))
+        self.assertEqual(closed, [True])
+        self.assertEqual([d["message"] for e, d in events if e == "error"], ["fixture schema failed"])
+        self.assertIn("fixture schema failed", conversation.history[-1].content)
+
     async def test_web_reports_failed_rea_calls_and_holds_unsupported_text(self):
         @tool
         def rea_inspect_fixture() -> str:
@@ -70,8 +91,8 @@ class PartialStreamingTests(unittest.IsolatedAsyncioTestCase):
             return "unused"
 
         @asynccontextmanager
-        async def connect():
-            yield SimpleNamespace(definitions={}, langchain_tools=lambda target: [rea_inspect_fixture])
+        async def connect(target=None):
+            yield SimpleNamespace(definitions={}, langchain_tools=lambda: [rea_inspect_fixture])
 
         class Executor:
             async def astream(self, *args, **kwargs):

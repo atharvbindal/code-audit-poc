@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import sys
 import tempfile
@@ -110,7 +111,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         backend = ReaBackend(Session(), [definition("inspect_pe_imports")], {"inspect_pe_imports": {"mutatesSession"}})
 
         @asynccontextmanager
-        async def connect():
+        async def connect(target=None):
             state["open"] = True
             try:
                 yield backend
@@ -133,6 +134,58 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(state["open"])
         self.assertIn("KERNEL32.dll", result["messages"][-1].content)
         self.assertEqual(len(context), 5)
+
+    async def test_plain_request_discovers_catalog_operations_from_status_and_evidence(self):
+        calls = []
+        ready = {"tool_availability": {"groups": [{"names": ["package_metadata_remote"],
+                                                    "available": False, "reason": "provider_unavailable"}]}}
+
+        class Session:
+            async def call_tool(self, name, arguments):
+                calls.append((name, arguments))
+                result = {"binary_session": {"result": ready},
+                          "package_metadata": {"result": {"additional_field": "publisher"}},
+                          "publisher_details": {"result": {"publisher": "Fixture Labs"}}}[name]
+                return CallToolResult(content=[], structuredContent=result)
+
+        backend = ReaBackend(Session(), [definition(name, readonly=True) for name in
+                                         ("package_metadata", "package_metadata_remote", "publisher_details")],
+                             {}, readiness=ready)
+
+        @asynccontextmanager
+        async def connect(target=None):
+            yield backend
+
+        class InventoryModel(ScriptedModel):
+            # Simulate a client that learns the operation names only from the preceding result.
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                last = messages[-1]
+                if last.type == "human":
+                    name, args = "rea_status", {}
+                else:
+                    data = json.loads(last.content)
+                    if last.name == "rea_status":
+                        matches = data["matches_for_request"]
+                        if len(matches) != 1:
+                            raise AssertionError(matches)
+                        name, args = "rea_list_tools", {"query": matches[0]["name"]}
+                    elif last.name == "rea_list_tools":
+                        name, args = "rea_call_tool", {"name": data["tools"][0]["name"], "arguments": {}}
+                    else:
+                        evidence = data["result"]
+                        if "additional_field" in evidence:
+                            name, args = "rea_list_tools", {"query": evidence["additional_field"]}
+                        else:
+                            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=evidence["publisher"]))])
+                call = {"id": str(len(messages)), "name": name, "args": args}
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
+
+        with patch.object(rea_backend, "connect_rea", connect), \
+             patch.object(agent, "build_chat_model", return_value=InventoryModel(replies=[])), redirect_stdout(io.StringIO()):
+            result, _ = await agent.stream_analysis({}, [], rea_backend.REA_GUIDE, "Describe the package metadata.",
+                                                    {"recursion_limit": 16}, "rea")
+        self.assertEqual(calls, [("binary_session", {}), ("package_metadata", {}), ("publisher_details", {})])
+        self.assertEqual(result["messages"][-1].content, "Fixture Labs")
 
     async def test_static_backend_runs_sync_scanner_without_connecting_rea(self):
         state = {"scanner_calls": 0}
@@ -161,9 +214,9 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         state = {"closed": False}
 
         @asynccontextmanager
-        async def connect():
+        async def connect(target=None):
             try:
-                yield SimpleNamespace(definitions={"inspect": None}, langchain_tools=lambda target=None: ["rea-tool"])
+                yield SimpleNamespace(definitions={"inspect": None}, langchain_tools=lambda: ["rea-tool"])
             finally:
                 state["closed"] = True
 

@@ -24,14 +24,13 @@ import urllib.error
 import urllib.request
 import uuid
 import webbrowser
-from contextlib import AsyncExitStack
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
-from langgraph.errors import GraphRecursionError
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -44,6 +43,7 @@ from starlette.staticfiles import StaticFiles
 import agent
 import context_handoff
 import model_config
+import planning
 from detection import EXTENSION_MAP, detect_language
 
 ROOT = Path(__file__).resolve().parent
@@ -51,8 +51,6 @@ WEB_DIR = ROOT / "web"
 UPLOAD_DIR = ROOT / "uploads"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 APPROVAL_TIMEOUT_SECONDS = 300
-MAX_TOOL_ROUNDS = 12
-MAX_TOOL_ROUNDS_REA = 20  # reverse engineering needs more steps (open, search, xrefs, decompile, ...)
 BACKENDS = ("static", "rea", "combined")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 APP_ID = "code-audit-agent"
@@ -151,10 +149,6 @@ def _rea_installed() -> bool:
     return entry.is_file()
 
 
-def _message_text(message: Any) -> str:
-    return agent.message_text(message)
-
-
 def _scanner_specs(target: "Target", backend: str) -> tuple[list[Any], dict[str, Any] | None]:
     """Scanner tools for a file or a whole project folder (refreshes the folder summary)."""
     return agent.scanner_specs_for(target.path, backend)
@@ -192,7 +186,22 @@ def _reject_pending_approvals(conversation_id: str) -> None:
 
 # --------------------------------------------------------------------------- agent turn
 
-async def _run_turn(conversation: Conversation, message: str, emit: Callable[[str, dict], None]) -> None:
+def _emit_message(emit: Callable[[str, dict], None], item: Any) -> None:
+    """Show one agent message: an answer or tool calls, or a tool result."""
+    if isinstance(item, AIMessage):
+        calls = list(getattr(item, "tool_calls", None) or [])
+        emit("message", {"text": agent.message_text(item), "final": not calls})
+        for call in calls:
+            emit("tool_call", {"id": call.get("id"), "name": call.get("name"), "args": call.get("args", {})})
+        emit("status", {"text": "Running " + ", ".join(c.get("name", "tool") for c in calls) if calls else ""})
+    elif isinstance(item, ToolMessage):
+        emit("tool_result", {"id": item.tool_call_id, "name": item.name, "content": agent.message_text(item),
+                             "failed": agent.tool_failed(item)})
+        emit("status", {"text": "Reading results"})
+
+
+async def _run_turn(conversation: Conversation, message: str, emit: Callable[[str, dict], None], *,
+                    intent: str | None = None) -> None:
     target = TARGETS.get(conversation.target_id)
     if target is None or not target.path.exists():
         emit("error", {"message": "The target file is no longer available. Start a new analysis."})
@@ -218,12 +227,10 @@ async def _run_turn(conversation: Conversation, message: str, emit: Callable[[st
         return
 
     system_prompt, sections = agent.build_system_prompt(target.path, conversation.backend, specs, repo_summary,
-                                                        report_format=WEB_FORMAT)
-    conversation.last_prompt = {"sections": sections, "prompt": system_prompt, "at": time.time(),
-                                "tools": agent.model_tool_views(specs, target.path, conversation.backend)}
+                                                        report_format=None if intent in planning.DRAFTS else WEB_FORMAT)
+    conversation.last_prompt = None
 
-    rounds = MAX_TOOL_ROUNDS if conversation.backend == "static" else MAX_TOOL_ROUNDS_REA
-    stop_reason = ""
+    rounds = agent.tool_round_budget(None, conversation.backend)
     invoke_config = {
         "configurable": {
             "target_file": str(target.path),
@@ -236,101 +243,51 @@ async def _run_turn(conversation: Conversation, message: str, emit: Callable[[st
         "recursion_limit": 2 * rounds + 1,
     }
 
-    human = HumanMessage(content=message)
-    new_messages: list[Any] = [human]
-    completed = False
-    rea_failure = ""
+    turn = agent.Turn([HumanMessage(content=message)], rounds)
     emit("status", {"text": "Thinking"})
+    common = {"model_cfg": model_cfg, "specs": specs, "system_prompt": system_prompt,
+              "history": conversation.history, "backend": conversation.backend, "target": target.path}
+    events = (planning.plan_turn(turn, **common) if intent in planning.DRAFTS
+              else agent.run_turn(turn, **common, invoke_config=invoke_config))
     try:
-        async with AsyncExitStack() as stack:
-            if specs:
-                emit("status", {"text": "Preparing scanners"})
-            invoke_config = await agent.attach_scanner_backend(stack, specs, invoke_config)
-            provider_tools: list[Any] = agent.scanner_provider_tools(invoke_config)
-            if conversation.backend != "static":
-                from rea_backend import connect_rea
-
-                emit("status", {"text": "Starting REA"})
-                rea = await stack.enter_async_context(connect_rea())
-                provider_tools += rea.langchain_tools(target.path)
-                emit("status", {"text": f"REA connected: {len(rea.definitions)} inspection operations"})
-
-            conversation.last_prompt["tools"] = agent.model_tool_views(
-                specs, target.path, conversation.backend, provider_tools=provider_tools,
-            )
-            executor = agent.build_agent_executor(model_cfg, specs, system_prompt, provider_tools)
-            async for mode, chunk in executor.astream(
-                {"messages": conversation.history + [human]},
-                config=invoke_config,
-                stream_mode=["messages", "updates"],
-            ):
-                if mode == "messages":
-                    piece = chunk[0] if isinstance(chunk, tuple) else chunk
-                    if isinstance(piece, AIMessageChunk):
-                        text = _message_text(piece)
-                        if text and not rea_failure:
-                            emit("token", {"text": text})
-                    continue
-
-                for node_update in (chunk or {}).values():
-                    if not isinstance(node_update, dict):
-                        continue
-                    for item in node_update.get("messages", []) or []:
-                        if isinstance(item, AIMessage) and not item.tool_calls and conversation.backend != "static":
-                            failure = rea_failure or agent.rea_failure_report([*new_messages, item], conversation.history)
-                            if failure:
-                                item = AIMessage(id=item.id, content=failure)
-                        new_messages.append(item)
-                        if isinstance(item, AIMessage):
-                            text = _message_text(item)
-                            calls = list(getattr(item, "tool_calls", None) or [])
-                            emit("message", {"text": text, "final": not calls})
-                            for call in calls:
-                                emit("tool_call", {
-                                    "id": call.get("id"),
-                                    "name": call.get("name"),
-                                    "args": call.get("args", {}),
-                                })
-                            if calls:
-                                emit("status", {"text": "Running " + ", ".join(c.get("name", "tool") for c in calls)})
-                            else:
-                                emit("status", {"text": ""})
-                        elif isinstance(item, ToolMessage):
-                            text = _message_text(item)
-                            if conversation.backend != "static":
-                                rea_failure = agent.rea_failure_report(new_messages, conversation.history)
-                            emit("tool_result", {
-                                "id": item.tool_call_id,
-                                "name": item.name,
-                                "content": text,
-                                "failed": agent.tool_failed(item),
-                            })
-                            emit("status", {"text": "Reading results"})
-        completed = True
+        async with aclosing(events):
+            async for event, data in events:
+                if event in ("status", "token"):
+                    emit(event, {"text": data})
+                elif event == "plan":
+                    emit("plan", {"id": uuid.uuid4().hex, "text": data})
+                elif event == "tools":
+                    views = agent.model_tool_views(specs, target.path, conversation.backend, provider_tools=data)
+                    conversation.last_prompt = {"sections": sections, "prompt": system_prompt, "at": time.time(),
+                                                "tools": views}
+                elif event == "plan_request":
+                    instructions, tools = data
+                    section = {"id": "plan", "title": "Plan mode", "text": instructions,
+                               "source": "planning.py", "separator": "\n\n"}
+                    conversation.last_prompt = {"sections": [*sections, section], "at": time.time(),
+                                                "prompt": system_prompt + section["separator"] + instructions,
+                                                "tools": agent.tool_views(tools), "planning": True}
+                elif event == "message":
+                    _emit_message(emit, data)
     except asyncio.CancelledError:
         _reject_pending_approvals(conversation.id)
-        kept, _ = context_handoff.handoff(new_messages, "it was stopped by the user.")
-        conversation.history.extend(kept)
+        conversation.history.extend(turn.history()[0])
         raise
-    except Exception as exc:  # Keep the UI readable for this POC.
-        cause = context_handoff.unwrap(exc)
-        if isinstance(cause, GraphRecursionError):
-            stop_reason = f"the tool-round limit ({rounds}) was reached."
-            emit("error", {"message": f"Tool-round limit ({rounds}) reached. Partial tool output is shown above."})
-        else:
-            stop_reason = "an error occurred: " + (" ".join(str(cause).split())[:300] or cause.__class__.__name__)
-            emit("error", {"message": " ".join(str(cause).split())[:500] or cause.__class__.__name__})
+    except Exception as exc:
+        # The web consumer can fail while the provider generator is suspended.
+        turn.error = context_handoff.unwrap(exc)
+        turn.completed = False
 
-    if completed:
-        conversation.history.extend(new_messages)
-    else:
-        # Keep the completed tool work for the next turn instead of discarding it.
-        kept, work = context_handoff.handoff(new_messages, stop_reason)
-        conversation.history.extend(kept)
-        if work["results"]:
-            emit("handoff", {**work, "rounds": rounds})
+    if turn.error is not None:
+        emit("error", {"message": f"Tool-round limit ({rounds}) reached. Partial tool output is shown above."
+                       if turn.round_limit_hit else turn.error_text[:500]})
+    kept, work = turn.history()
+    conversation.history.extend(kept)
+    if work and work["results"]:
+        emit("handoff", {**work, "rounds": rounds})
 
-    chars, tokens = agent.estimate_context_size(system_prompt, conversation.history)
+    actual_prompt = (conversation.last_prompt or {}).get("prompt", system_prompt)
+    chars, tokens = agent.estimate_context_size(actual_prompt, conversation.history)
     emit("context", {"characters": chars, "tokens": tokens, "model": model_cfg.get("model")})
 
 
@@ -436,7 +393,7 @@ async def get_architecture(request: Request) -> JSONResponse:
     import architecture
 
     return JSONResponse(await asyncio.to_thread(
-        architecture.build, max_tool_rounds=MAX_TOOL_ROUNDS, approval_timeout=APPROVAL_TIMEOUT_SECONDS, rea_installed=_rea_installed()))
+        architecture.build, approval_timeout=APPROVAL_TIMEOUT_SECONDS, rea_installed=_rea_installed()))
 
 
 async def get_pipeline(request: Request) -> JSONResponse:
@@ -454,16 +411,19 @@ async def get_pipeline(request: Request) -> JSONResponse:
     if backend not in BACKENDS:
         return _error("Unknown backend.")
     try:
+        rea_tools = None
+        if not sent and backend != "static" and _rea_installed():
+            rea_tools = await agent.rea_catalog(target.path)
         view = await asyncio.to_thread(
-            pipeline_view.build, target.path, backend, report_format=WEB_FORMAT, max_tool_rounds=MAX_TOOL_ROUNDS,
+            pipeline_view.build, target.path, backend, report_format=WEB_FORMAT, rea_tools=rea_tools,
             approval_timeout=APPROVAL_TIMEOUT_SECONDS, sent=sent, repo_summary=target.repo,
         )
-    except (OSError, ValueError) as exc:
-        return _error(f"Could not describe this run: {exc}")
+    except Exception as exc:
+        return _error(f"Could not describe this run: {context_handoff.unwrap(exc)}")
     if conversation is not None:
         view["conversation"] = {"id": conversation.id, "title": conversation.title,
                                 "trace": [event for event in conversation.events if event["type"] in
-                                          ("user", "tool_call", "tool_result", "approval", "approval_result", "message", "error")]}
+                                          ("user", "plan", "tool_call", "tool_result", "approval", "approval_result", "message", "error")]}
     return JSONResponse(view)
 
 
@@ -720,13 +680,23 @@ async def resolve_approval(request: Request) -> JSONResponse:
 
 async def chat(request: Request) -> Response:
     body = await request.json()
-    message = str(body.get("message", "")).strip()
+    note = str(body.get("message", "")).strip()
+    intent = body.get("plan")
+    if intent is not None and intent not in planning.INTENTS:
+        return _error("Unknown plan step.")
+    plan = str(body.get("plan_text") or "").strip()
+    if intent in (planning.REVISE, planning.RUN) and not plan:
+        return _error("The plan is empty.")
+    message = planning.request_text(intent, note, plan) if intent else note
     if not message:
         return _error("Type a message first.")
     if len(message) > 20000:
         return _error("Message is too long (20,000 characters maximum).")
 
     conversation = CONVERSATIONS.get(str(body.get("conversation_id") or ""))
+    plan_id = body.get("plan_id")
+    if plan_id and (conversation is None or intent not in (planning.REVISE, planning.RUN)):
+        return _error("Select a plan in this conversation first.")
     if conversation is None:
         target = TARGETS.get(str(body.get("target_id") or ""))
         if target is None:
@@ -749,6 +719,12 @@ async def chat(request: Request) -> Response:
 
     if conversation.busy:
         return _error("This conversation is still running.", 409)
+    if plan_id:
+        draft = next((event for event in conversation.events
+                      if event["type"] == "plan" and event.get("id") == plan_id), None)
+        if draft is None or draft.get("submitted"):
+            return _error("This plan is unavailable or was already submitted.", 409)
+        draft.update(submitted=intent, submitted_text=plan)
     conversation.busy = True
 
     loop = asyncio.get_running_loop()
@@ -759,12 +735,16 @@ async def chat(request: Request) -> Response:
             conversation.events.append({"type": kind, **data})
         loop.call_soon_threadsafe(queue.put_nowait, (kind, data))
 
-    emit("user", {"text": message})
+    emit("user", {"text": planning.shown_text(intent, note) if intent else note})
     queue.put_nowait(("conversation", conversation.summary()))
 
     async def runner() -> None:
         try:
-            await _run_turn(conversation, message, emit)
+            await _run_turn(conversation, message, emit, intent=intent)
+        except Exception as exc:
+            # Failures during setup must also reach the SSE client before done.
+            cause = context_handoff.unwrap(exc)
+            emit("error", {"message": " ".join(str(cause).split())[:500] or type(cause).__name__})
         finally:
             conversation.busy = False
             loop.call_soon_threadsafe(queue.put_nowait, ("done", {}))

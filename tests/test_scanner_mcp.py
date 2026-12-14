@@ -266,8 +266,8 @@ class LiveScannerMcpTests(unittest.IsolatedAsyncioTestCase):
             return "REA fixture observation."
 
         @asynccontextmanager
-        async def connect():
-            yield SimpleNamespace(definitions={"fixture": None}, langchain_tools=lambda target=None: [rea_fixture])
+        async def connect(target=None):
+            yield SimpleNamespace(definitions={"fixture": None}, langchain_tools=lambda: [rea_fixture])
 
         model = ScriptedModel(replies=[
             AIMessage(content="", tool_calls=[{"name": "run_ruff", "args": {}, "id": "static"}, {"name": "rea_fixture", "args": {}, "id": "rea"}]),

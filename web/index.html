@@ -151,7 +151,7 @@
             <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/></svg>
           </button>
         </form>
-        <div class="composer-hint">Enter to send, Shift+Enter for a new line. Reports are detection only and can contain false positives.</div>
+        <div class="composer-hint"><span class="plan-chip hidden" id="planChip" title="Plan mode is on: the agent proposes a plan before it runs tools. Change it in Settings.">Plan first · trial</span>Enter to send, Shift+Enter for a new line. Reports are detection only and can contain false positives.</div>
       </footer>
     </main>
   </div>
@@ -201,6 +201,11 @@
         <label class="checkbox hidden" id="clearKeyRow"><input type="checkbox" id="clearKey"> Remove the saved key</label>
       </div>
 
+      <div class="field">
+        <label class="checkbox"><input type="checkbox" id="planModeInput"> Plan before running tools (trial)</label>
+        <span class="field-hint">The agent first proposes which tools it will use, in what order, and why. You can edit the plan or ask for changes, then run it. Saved in this browser only.</span>
+      </div>
+
       <div class="test-result hidden" id="testResult" role="status"></div>
       <p class="settings-note">Saved to <code>openai_config.txt</code> in the project folder, in plain text. Keep that file private.</p>
 
@@ -214,6 +219,7 @@
   </dialog>
   <div class="toast hidden" id="toast" role="status"></div>
   <script src="/static/markdown.js"></script>
+  <script src="/static/plan_cards.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

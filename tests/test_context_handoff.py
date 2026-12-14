@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from langchain.agents import create_agent
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from starlette.testclient import TestClient
 
@@ -71,7 +71,7 @@ class WebHandoffTests(unittest.TestCase):
         model = Looping()
         patches = [
             patch.object(model_config, "CONFIG_PATH", Path(directory.name) / "openai_config.txt"),
-            patch.object(web_app, "MAX_TOOL_ROUNDS", 2),
+            patch.object(agent, "STATIC_TOOL_ROUNDS", 2),
             patch.object(agent, "build_agent_executor",
                          lambda cfg, specs, prompt, extra=(): create_agent(model=model, tools=[s.tool for s in specs] + list(extra), system_prompt=prompt)),
         ]
@@ -122,6 +122,52 @@ class ThoughtSignatureTests(unittest.TestCase):
         payload = llm._get_request_payload([HumanMessage(content="hi"), message, ToolMessage(content="ok", tool_call_id="call_1")])
         assistant = next(m for m in payload["messages"] if m["role"] == "assistant")
         self.assertEqual(assistant["tool_calls"][0]["extra_content"], signature)
+
+    def test_streamed_signature_survives_chunk_merging_and_lives_on_the_message(self):
+        signature = {"google": {"thought_signature": "SIG"}}
+        first = model_client.ProviderFieldChatOpenAI(model="m", api_key="x", base_url="http://localhost:1/v1")
+
+        def chunk(delta):
+            return {"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+
+        start = {"index": 0, "id": "call_s", "type": "function", "function": {"name": "f", "arguments": ""}, "extra_content": signature}
+        deltas = [{"role": "assistant", "tool_calls": [start]},
+                  {"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]},
+                  {"tool_calls": [{"index": 0, "id": "call_s", "extra_content": signature}]}]   # a repeated signature
+        merged = None
+        for delta in deltas:
+            piece = first._convert_chunk_to_generation_chunk(chunk(delta), AIMessageChunk, {}).message
+            merged = piece if merged is None else merged + piece
+        message = AIMessage(content="", tool_calls=merged.tool_calls, additional_kwargs=merged.additional_kwargs)
+
+        # A different client instance (as after a new turn or restart) reads the signature from the history alone.
+        second = model_client.ProviderFieldChatOpenAI(model="m", api_key="x", base_url="http://localhost:1/v1")
+        payload = second._get_request_payload([HumanMessage(content="hi"), message, ToolMessage(content="ok", tool_call_id="call_s")])
+        assistant = next(m for m in payload["messages"] if m["role"] == "assistant")
+        self.assertEqual(assistant["tool_calls"][0]["extra_content"], signature)               # not "SIGSIG"
+        self.assertNotIn(model_client.EXTRA_KEY, json.dumps(payload))                          # never sent as its own field
+        self.assertFalse(hasattr(model_client, "_EXTRA_BY_CALL_ID"))                           # no process-wide cache
+
+    def test_reused_call_ids_keep_their_own_message_signature(self):
+        model = model_client.ProviderFieldChatOpenAI(model="fixture", api_key="x", base_url="http://localhost:1/v1")
+        messages = []
+        for signature in ("first", "second", None):
+            pairs = [["same", {"signature": signature}]] if signature else []
+            messages.extend([HumanMessage(content="hi"),
+                             AIMessage(content="", tool_calls=[{"name": "f", "args": {}, "id": "same"}],
+                                       additional_kwargs={model_client.EXTRA_KEY: pairs}),
+                             ToolMessage(content="ok", tool_call_id="same")])
+        payload = model._get_request_payload(messages)
+        calls = [m["tool_calls"][0] for m in payload["messages"] if m["role"] == "assistant"]
+        self.assertEqual([c.get("extra_content") for c in calls], [{"signature": "first"}, {"signature": "second"}, None])
+
+    def test_messages_without_signatures_are_unchanged(self):
+        llm = model_client.ProviderFieldChatOpenAI(model="m", api_key="x", base_url="http://localhost:1/v1")
+        message = AIMessage(content="", tool_calls=[{"name": "f", "args": {}, "id": "plain"}])
+        payload = llm._get_request_payload([HumanMessage(content="hi"), message, ToolMessage(content="ok", tool_call_id="plain")])
+        assistant = next(m for m in payload["messages"] if m["role"] == "assistant")
+        self.assertNotIn("extra_content", assistant["tool_calls"][0])
 
     def test_reasoning_tags_are_hidden_from_answers(self):
         self.assertEqual(agent.message_text(AIMessage(content="<thought>plan</thought>\n## Report")), "## Report")

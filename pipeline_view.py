@@ -40,15 +40,16 @@ def _not_offered(target: Path, backend: str, specs, repo_summary) -> list[str]:
     return reasons
 
 
-def build(target: Path, backend: str, *, report_format: str, max_tool_rounds: int, approval_timeout: int,
-          sent: dict[str, Any] | None = None, repo_summary: dict | None = None) -> dict[str, Any]:
+def build(target: Path, backend: str, *, report_format: str, approval_timeout: int,
+          sent: dict[str, Any] | None = None, repo_summary: dict | None = None, rea_tools=None) -> dict[str, Any]:
+    max_tool_rounds = agent.tool_round_budget(None, backend)
     specs, summary = agent.scanner_specs_for(target, backend)
     repo_summary = summary if summary is not None else repo_summary
     if sent:
         prompt, sections, tools, mode = sent["prompt"], sent["sections"], sent["tools"], "sent"
     else:
         prompt, sections = agent.build_system_prompt(target, backend, specs, repo_summary, report_format=report_format)
-        tools, mode = agent.model_tool_views(specs, target, backend), "preview"
+        tools, mode = agent.model_tool_views(specs, target, backend, rea_tools=rea_tools), "preview"
     chars, tokens = len(prompt), (len(prompt) + 3) // 4
     model = _model()
     is_repo = target.is_dir()
@@ -83,6 +84,18 @@ def build(target: Path, backend: str, *, report_format: str, max_tool_rounds: in
 
     stage("prompt", "System prompt", f"{len([s for s in sections if s['text']])} sections, {chars:,} characters (about {tokens:,} tokens)",
           [f"{s['title']} - from {s['source']}" for s in sections if s["text"]], "prompt", ["prompt"])
+
+    def view(rounds):
+        return {"mode": mode, "target": {"name": target.name, "is_dir": is_repo}, "backend": backend, "model": model,
+                "stages": stages, "sections": sections, "prompt": prompt, "tools": tools,
+                "stats": {"characters": chars, "tokens": tokens, "max_tool_rounds": rounds}}
+
+    if sent and sent.get("planning"):
+        stage("plan", "Plan mode", "A draft for review", [
+            "The model proposes steps without executing tools. Run plan starts a separate turn.",
+            "Tool schemas were supplied with tool_choice set to none." if tools else
+            "The provider rejected tool_choice. Tool names were included in the prompt instead."], "model")
+        return view(0)
 
     stage("model", "Model", f"{model['name']} via {model['host']}",
           ["Any OpenAI-compatible API with tool calling (Settings).", "Temperature 0.1; responses stream to the chat as they are written."],
@@ -120,6 +133,4 @@ def build(target: Path, backend: str, *, report_format: str, max_tool_rounds: in
           ["Each finding: file, line, rule, severity, message and the reported line with one line of context.",
            "Tool cards in the chat show findings as they arrive; the model writes the final Markdown report."], "output")
 
-    return {"mode": mode, "target": {"name": target.name, "is_dir": is_repo}, "backend": backend, "model": model,
-            "stages": stages, "sections": sections, "prompt": prompt, "tools": tools,
-            "stats": {"characters": chars, "tokens": tokens, "max_tool_rounds": max_tool_rounds}}
+    return view(max_tool_rounds)

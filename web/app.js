@@ -590,13 +590,18 @@
           resume.type = "button";
           resume.addEventListener("click", () => {
             resume.disabled = true;
-            send("Continue the analysis from where you stopped, using the results you already have, and then give the final report.");
+            send("Continue the analysis from where you stopped, using the results you already have, and then give the final report.",
+                 { plan: null });
           });
           card.append(resume);
         }
         state.turn.body.insertBefore(card, state.turn.status);
         break;
       }
+      case "plan":
+        if (state.turn.segment) finishSegment("", false);
+        state.turn.body.insertBefore(plans.card(data, state.conversationId), state.turn.status);
+        break;
       case "context":
         $("contextMeter").textContent = "~" + Number(data.tokens).toLocaleString() + " tokens";
         $("contextMeter").title = Number(data.characters).toLocaleString() + " characters in context" + (data.model ? " · " + data.model : "");
@@ -637,16 +642,24 @@
     $("exportBtn").classList.remove("hidden");
   }
 
+  const plans = window.createPlanCards({ el, send });
+
+  function renderPlanChip() {
+    $("planChip").classList.toggle("hidden", !plans.enabled());
+  }
+
   /* ------------------------------------------------------------ streaming */
 
-  async function send(text) {
+  // plan: "draft" | "revise" | "run" (plan mode, trial) or null for a normal turn.
+  async function send(text, { plan = plans.enabled() ? "draft" : null, planText = "", planId = null, shown = text } = {}) {
     text = text.trim();
-    if (!text || state.streaming) return;
+    shown = shown.trim();
+    if (!shown || state.streaming) return;
     const firstMessage = !state.conversationId;
     if (firstMessage && !targetReady()) return;
 
     $("welcome").classList.add("hidden");
-    addUserMessage(text);
+    addUserMessage(shown);
     startTurn();
     setStatus("Connecting");
     $("input").value = "";
@@ -659,6 +672,9 @@
     updateComposer();
 
     const payload = { message: text };
+    if (plan) payload.plan = plan;
+    if (planText) payload.plan_text = planText;
+    if (planId) payload.plan_id = planId;
     if (firstMessage) {
       payload.target_id = state.target.id;
       payload.backend = state.backend;
@@ -666,8 +682,10 @@
       payload.conversation_id = state.conversationId;
     }
 
+    let accepted = false;
     try {
       const response = await postJson("/api/chat", payload, { signal: controller.signal });
+      accepted = true;
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -715,6 +733,7 @@
       refreshConversations();
       $("input").focus();
     }
+    return accepted;
   }
 
   /* -------------------------------------------------------- conversations */
@@ -756,6 +775,7 @@
       del.addEventListener("click", async (event) => {
         event.stopPropagation();
         await api("/api/conversations/" + item.id, { method: "DELETE" });
+        plans.forget(item.id);
         if (item.id === state.conversationId) newChat();
         refreshConversations();
       });
@@ -818,6 +838,8 @@
     let css = "";
     try { css = await (await fetch("/static/app.css")).text(); } catch (_) { /* export without styles */ }
     const clone = $("messages").cloneNode(true);
+    clone.querySelectorAll(".plan-text").forEach((box) => box.replaceWith(el("pre", "", box.value)));
+    clone.querySelectorAll(".plan-guide, .plan-actions, .plan-hint").forEach((node) => node.remove());
     clone.querySelectorAll(".msg-actions, .code-toolbar button, .status-line, .approval-actions button, .html-preview, .preview-note").forEach((n) => n.remove());
     clone.querySelectorAll("pre.hidden").forEach((n) => n.classList.remove("hidden"));
     clone.querySelectorAll(".tool-card").forEach((n) => n.classList.add("open"));
@@ -901,6 +923,7 @@
     $("apiKeyInput").type = "password";
     $("toggleKey").textContent = "Show";
     $("clearKey").checked = false;
+    $("planModeInput").checked = plans.enabled();
     select.value = providerFor(cfg.base_url).id;
     $("modelHint").textContent = "";
     $("testResult").classList.add("hidden");
@@ -941,6 +964,8 @@
     $("saveSettings").disabled = true;
     try {
       const saved = await (await postJson("/api/settings", settingsBody())).json();
+      plans.setEnabled($("planModeInput").checked);
+      renderPlanChip();
       Object.assign(state.config, saved);
       $("settingsDialog").close();
       renderModelLine();
@@ -1102,7 +1127,7 @@
     if (!events.length) { body.append(el("div", "empty-state", "Nothing has happened in this conversation yet.")); return; }
     for (const event of events) {
       let kind = event.type, text = "", cls = "t-" + event.type;
-      if (event.type === "user") text = event.text;
+      if (event.type === "user" || event.type === "plan") text = event.text;
       else if (event.type === "tool_call") text = event.name + "(" + JSON.stringify(event.args || {}) + ")";
       else if (event.type === "tool_result") {
         text = event.name + ": " + (event.content || "").split("\n").slice(0, 3).join("\n");
@@ -1152,7 +1177,7 @@
       return;
     }
     const data = promptsState.data;
-    meta.append(el("span", "badge " + (data.mode === "sent" ? "ok" : "info"), data.mode === "sent" ? "Exactly what was sent on the latest turn" : "Preview of what the next message will send"));
+    meta.append(el("span", "badge " + (data.mode === "sent" ? "ok" : "info"), data.mode === "sent" ? "Exactly what was sent on the latest turn" : "Preview of a standard run"));
     meta.append(el("span", "", (data.target.is_dir ? "Project " : "File ") + data.target.name + "  ·  " + data.backend + " backend  ·  " + data.model.name + " via " + data.model.host));
     renderPrompts();
   }
@@ -1683,6 +1708,7 @@
       suggestion.addEventListener("click", () => send(suggestion.dataset.prompt));
     }
 
+    renderPlanChip();
     const input = $("input");
     input.addEventListener("input", () => { autoGrow(); updateComposer(); });
     input.addEventListener("keydown", (event) => {

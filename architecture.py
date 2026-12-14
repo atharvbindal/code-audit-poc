@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import model_config
+from agent import REA_TOOL_ROUNDS, STATIC_TOOL_ROUNDS
 import rea_engines
 import tool_catalog
 from scanner_core import SCANNERS
@@ -22,7 +23,7 @@ def _status(ok: bool | None, text: str) -> dict[str, Any]:
     return {"state": "ok" if ok else ("info" if ok is None else "missing"), "text": text}
 
 
-def build(*, max_tool_rounds: int, approval_timeout: int, rea_installed: bool) -> dict[str, Any]:
+def build(*, approval_timeout: int, rea_installed: bool) -> dict[str, Any]:
     cfg = model_config.read_model_config()
     model_ok = model_config.settings_problem(cfg["base_url"], cfg["model"], cfg["api_key"]) is None
     host = urlparse(cfg["base_url"]).netloc or cfg["base_url"]
@@ -84,10 +85,11 @@ def build(*, max_tool_rounds: int, approval_timeout: int, rea_installed: bool) -
             {"id": "loop", "kind": "agent", "title": "Agent loop", "subtitle": "LangChain create_agent (LangGraph ReAct)",
              "files": ["agent.py (build_agent_executor, stream_analysis)", "web_app.py (_run_turn)"],
              "summary": "Calls the model, runs the tools it asks for, feeds results back, and repeats until it answers.",
-             "details": [f"At most {max_tool_rounds} tool rounds per message; then the tool output collected so far is shown.",
+             "details": [f"At most {STATIC_TOOL_ROUNDS} tool rounds per message with the scanners and {REA_TOOL_ROUNDS} with REA; "
+                         "then the completed tool output is kept for the next message.",
                          "Detection only: the rules forbid writing fixes or claiming findings no tool reported.",
                          "Follow-up questions resend the whole conversation, so earlier tool output stays available."],
-             "status": _status(None, f"Up to {max_tool_rounds} rounds")},
+             "status": _status(None, f"Up to {STATIC_TOOL_ROUNDS} / {REA_TOOL_ROUNDS} rounds")},
             {"id": "model", "kind": "external", "title": "Model API", "subtitle": "Any OpenAI-compatible endpoint",
              "files": ["model_config.py"],
              "summary": "The only component outside this PC (unless you use a local server such as Ollama).",
@@ -117,7 +119,7 @@ def build(*, max_tool_rounds: int, approval_timeout: int, rea_installed: bool) -
              "status": _status(all(catalog[name]["available"] for name in SCANNERS), "4 scanners"),
              "children": [scanner_child(name) for name in SCANNERS]},
             {"id": "rea", "kind": "mcp", "title": "REA MCP server", "subtitle": "Reverse-engineering inspection (optional)",
-             "files": ["rea_backend.py", "rea_engines.py", "setup_rea.ps1", ".rea-runtime/"],
+             "files": ["rea_backend.py", "rea_results.py", "rea_engines.py", "setup_rea.ps1"],
              "summary": "Inspects binaries, packages and apps for the REA and Combined backends.",
              "details": ["The model gets rea_status, direct tools for common operations (rea_inspect_pe_imports, rea_search_strings, ...) with the target path filled in, rea_list_tools/rea_call_tool for the rest of the catalog, and rea_read_result to page or search large results.",
                          "A read-only filter blocks operations that modify or execute the target, export data, or change settings.",
