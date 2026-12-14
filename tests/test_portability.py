@@ -1,6 +1,9 @@
 """Checks that a fresh PC, or a copied project folder, sets up cleanly."""
 import ast
+import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -142,6 +145,91 @@ class CopiedFolderTests(unittest.TestCase):
         (old / "release").write_text('JAVA_VERSION="17.0.9"\n', encoding="utf-8")
         with patch.dict("os.environ", {"JAVA_HOME": str(old)}):
             self.assertEqual(rea_engines.engine_env()["JAVA_HOME"], str(jdk))  # too old: use the portable one
+
+
+class LinuxInstallerTests(unittest.TestCase):
+    """setup_linux.sh and start_ui.sh stay in step with the Windows installers."""
+
+    def setUp(self):
+        self.setup = (ROOT / "setup_linux.sh").read_text(encoding="utf-8")
+        self.start = (ROOT / "start_ui.sh").read_text(encoding="utf-8")
+
+    def pin(self, name):
+        return re.search(rf"^{name}=(\S+)$", self.setup, re.MULTILINE).group(1)
+
+    def test_scripts_are_strict_bash_with_lf_endings(self):
+        for name in ("setup_linux.sh", "start_ui.sh"):
+            raw = (ROOT / name).read_bytes()
+            self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"), name)
+            self.assertIn(b"set -euo pipefail", raw, name)
+            self.assertNotIn(b"\r", raw, name)
+        self.assertIn("*.sh text eol=lf", (ROOT / ".gitattributes").read_text(encoding="utf-8"))
+
+    def test_versions_match_the_windows_installers(self):
+        windows_rea = (ROOT / "setup_rea.ps1").read_text(encoding="utf-8")
+        windows_engines = (ROOT / "setup_rea_engines.ps1").read_text(encoding="utf-8")
+        self.assertIn(f"$NodeVersion = '{self.pin('NODE_VERSION')}'", windows_rea)
+        self.assertIn(f"$ReaVersion = '{self.pin('REA_VERSION')}'", windows_rea)
+        self.assertIn(f"$GhidraSeries = '{self.pin('GHIDRA_SERIES')}'", windows_engines)
+        self.assertIn(f"jadx-headless-mcp {self.pin('JADX_VERSION')}", (ROOT / "rea_engines.py").read_text(encoding="utf-8"))
+        for arch in ("X64", "ARM64"):
+            self.assertRegex(self.pin(f"NODE_SHA256_{arch}"), r"^[0-9a-f]{64}$")
+
+    def test_installs_node_where_the_backend_looks(self):
+        self.assertIn("node=$runtime/node_modules/node/bin/node", self.setup)
+        self.assertIn('"node_modules" / "node" / "bin" / "node"', (ROOT / "rea_backend.py").read_text(encoding="utf-8"))
+
+    def test_checks_the_same_imports_as_start_ui_cmd(self):
+        windows = re.search(r'set "IMPORTS=(import [^"]+)"', (ROOT / "start_ui.cmd").read_text(encoding="utf-8")).group(1)
+        self.assertIn(f'imports="${{START_UI_IMPORTS:-{windows}}}"', self.setup)
+
+    def test_launcher_honours_no_browser(self):
+        self.assertIn("NO_BROWSER", self.start)
+        self.assertIn("web_app.py", self.start)
+
+    def release_info(self, kind, payload):
+        """Run the script's own metadata parser on a sample, offline."""
+        code = re.search(r"<<'PY'\n(.*?)\nPY\n", self.setup, re.DOTALL).group(1)
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "sample"
+            source.write_text(payload, encoding="utf-8")
+            return subprocess.run([sys.executable, "-IB", "-", kind, str(source), "12.1", "0.7.1"],
+                                  input=code, capture_output=True, text=True)
+
+    def test_metadata_parser_picks_the_newest_stable_ghidra_with_its_digest(self):
+        digest = "a" * 64
+        releases = [
+            {"tag_name": "Ghidra_12.1.4_build", "prerelease": False, "draft": False, "body": "", "assets": [
+                {"name": "ghidra_12.1.4_PUBLIC_20260921.zip", "digest": "sha256:" + digest,
+                 "browser_download_url": "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.4_build/ghidra_12.1.4_PUBLIC_20260921.zip"}]},
+            {"tag_name": "Ghidra_12.1.9_build", "prerelease": True, "draft": False, "body": "", "assets": []},
+            {"tag_name": "Ghidra_12.0_build", "prerelease": False, "draft": False, "body": "", "assets": []},
+        ]
+        result = self.release_info("ghidra", json.dumps(releases))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), [digest, releases[0]["assets"][0]["browser_download_url"]])
+
+    def test_metadata_parser_refuses_downloads_without_a_checksum(self):
+        jdk = [{"binary": {"package": {"name": "OpenJDK21U-jdk_x64_linux_hotspot.tar.gz", "checksum": "",
+                                       "link": "https://github.com/adoptium/x/OpenJDK21U-jdk_x64_linux_hotspot.tar.gz"}}}]
+        result = self.release_info("jdk", json.dumps(jdk))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_metadata_parser_reads_reas_jadx_pin(self):
+        digest = "b" * 64
+        url = "https://github.com/example/jadx-headless-mcp/releases/download/v0.7.1/jadx-headless-mcp-0.7.1-all.jar"
+        result = self.release_info("jadx", f'export const JADX = {{ version: "0.7.1", sha256: "{digest}", url: "{url}" }};')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), [digest, url])
+
+    def test_bash_accepts_both_scripts(self):
+        bash = shutil.which("bash")
+        if not bash or subprocess.run([bash, "-c", "true"], capture_output=True).returncode != 0:
+            self.skipTest("bash is not available")
+        for name in ("setup_linux.sh", "start_ui.sh"):
+            result = subprocess.run([bash, "-n", str(ROOT / name)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
 
 if __name__ == "__main__":

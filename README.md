@@ -39,6 +39,38 @@ saved and a copied project keeps working. If Windows long paths are disabled
 and the project folder path is too long for Ghidra's files, the installer stops
 before extracting and says how short the path must be.
 
+## Setup on Linux
+
+Install Python 3.11, 3.12 or 3.13 (64-bit) with its `venv` module and the
+download tools, for example on Debian or Ubuntu:
+
+```bash
+sudo apt install python3 python3-venv curl xz-utils unzip
+```
+
+Then, from the project folder:
+
+```bash
+bash setup_linux.sh              # .venv, plus Node 22.23.4 and rea-agents 6.8.0 in .rea-runtime
+bash setup_linux.sh --engines    # also Ghidra 12.1.x and JADX (and a portable JDK 21 if none is found)
+bash start_ui.sh                 # start the web UI; NO_BROWSER=1 skips opening a browser
+```
+
+| Option | Effect |
+|---|---|
+| `--no-rea` | Python packages only (static scanners) |
+| `--ghidra`, `--jadx`, `--engines` | Install Ghidra, JADX, or both into `.rea-engines` |
+| `--dry-run` | Show every download and target folder without changing anything |
+| `--help` | List the options |
+
+It works the same way as the Windows installers: everything stays inside the
+project folder, nothing needs root, and every download is checked against its
+SHA-256 (Node against the checksums pinned in the script, Ghidra against the
+digest GitHub publishes, JADX against REA's own pin, the JDK against
+Adoptium's). Running it again skips whatever is already installed and
+verified. `start_ui.sh` repairs `.venv` first if it is missing or broken.
+Supported on x86_64 and aarch64 Linux.
+
 Manual setup (other platforms, or without the starter):
 
 ```bash
@@ -294,6 +326,8 @@ On Windows, install the project-local runtime and pinned official REA package:
 .\setup_rea.ps1
 ```
 
+On Linux, `bash setup_linux.sh` does the same (see [Setup on Linux](#setup-on-linux)).
+
 This installs Node 22.23.4 and `rea-agents` 6.8.0 inside `.rea-runtime`.
 It uses npm already installed on this computer. REA and Node are installed
 only for this project. After moving the project, re-run the script to restore
@@ -393,6 +427,7 @@ Pick one:
   is shown live; Cancel stops it, and running it again resumes.
 - **Double-click `install_engines.cmd`.** It shows what it will download,
   asks once, installs, and prints readiness.
+- **Linux:** `bash setup_linux.sh --engines`.
 
 Both download about 590 MB (Ghidra 12.1.x from the official
 NationalSecurityAgency GitHub release, and the jadx-headless-mcp JAR that REA
