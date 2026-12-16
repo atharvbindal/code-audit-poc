@@ -82,6 +82,7 @@
 
           <div class="selected-target hidden" id="selectedTarget"></div>
 
+          <div class="analysis-options">
           <div class="backend-picker" role="radiogroup" aria-label="Analysis backend">
             <span class="picker-label">Backend</span>
             <div class="segmented" id="backendPicker">
@@ -89,6 +90,14 @@
               <button type="button" role="radio" data-backend="rea" aria-checked="false" title="REA reverse-engineering inspection">REA</button>
               <button type="button" role="radio" data-backend="combined" aria-checked="false" title="Scanners and REA together">Combined</button>
             </div>
+          </div>
+          <div class="backend-picker" role="radiogroup" aria-label="Audit skills">
+            <span class="picker-label">Skills</span>
+            <div class="segmented" id="skillsPicker">
+              <label title="Include matching guides and allow skill lookups"><input type="radio" name="skills" value="auto" checked><span>Auto</span></label>
+              <label title="Keep analysis tools and disable all skill guidance for this chat"><input type="radio" name="skills" value="off" id="skillsOff"><span>Off</span></label>
+            </div>
+          </div>
           </div>
           <div class="notice hidden" id="setupNotice"></div>
 
@@ -151,7 +160,7 @@
             <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/></svg>
           </button>
         </form>
-        <div class="composer-hint"><span class="plan-chip hidden" id="planChip" title="Plan mode is on: the agent proposes a plan before it runs tools. Change it in Settings.">Plan first · trial</span>Enter to send, Shift+Enter for a new line. Reports are detection only and can contain false positives.</div>
+        <div class="composer-hint"><span class="plan-chip hidden" id="planChip" title="Plan mode is on: the agent proposes a plan before it runs tools. Change it in Settings.">Plan first · beta</span>Enter to send, Shift+Enter for a new line. Reports are detection only and can contain false positives.</div>
       </footer>
     </main>
   </div>
@@ -202,7 +211,7 @@
       </div>
 
       <div class="field">
-        <label class="checkbox"><input type="checkbox" id="planModeInput"> Plan before running tools (trial)</label>
+        <label class="checkbox"><input type="checkbox" id="planModeInput"> Plan before running tools (beta)</label>
         <span class="field-hint">The agent first proposes which tools it will use, in what order, and why. You can edit the plan or ask for changes, then run it. Saved in this browser only.</span>
       </div>
 
@@ -220,6 +229,8 @@
   <div class="toast hidden" id="toast" role="status"></div>
   <script src="/static/markdown.js"></script>
   <script src="/static/plan_cards.js"></script>
+  <script src="/static/skills_panel.js"></script>
+  <script src="/static/skill_display.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

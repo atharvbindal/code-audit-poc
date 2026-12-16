@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from detection import detect_language  # labels only; repository scans are not limited to these
+from detection import CPPCHECK_EXTENSIONS, RUFF_EXTENSIONS, detect_language
 from finding_context import read_source_lines, source_context
 from scanner_core import (
     SCANNERS,
@@ -56,8 +56,6 @@ SKIP_DIRS = {
     ".idea", ".vscode", "Pods", ".gradle", "bin", "obj",
 }
 GLOB_CHARS = set("*?[")
-RUFF_EXTENSIONS = {".py", ".pyi"}
-CPPCHECK_EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".c++", ".h", ".hh", ".hpp", ".hxx", ".h++", ".ipp", ".tpp", ".inl"}
 _LIZARD_FALLBACK = {
     "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "m", "mm", "java", "cs", "js", "jsx", "mjs", "cjs", "ts", "tsx",
     "py", "rb", "go", "swift", "kt", "kts", "php", "scala", "lua", "rs", "erl", "hrl", "dart", "vue", "sol",

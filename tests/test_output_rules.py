@@ -46,6 +46,16 @@ class OutputRuleTests(unittest.TestCase):
         self.assertIn('["HIGH", "MEDIUM", "LOW"].includes(text)', script)
         self.assertIn("exactly HIGH, MEDIUM, or LOW", web_app.WEB_FORMAT)
 
+    def test_evidence_is_labelled_and_quoted_with_line_numbers(self):
+        for rule in (web_app.WEB_FORMAT, agent.CLI_FORMAT):
+            self.assertIn("  41 | code", rule)
+            self.assertIn("exactly", rule)                  # copied from the scanner, never retyped
+        self.assertIn("path:line, tool, rule and severity", web_app.WEB_FORMAT)
+        self.assertIn("never put the location inside the code block", web_app.WEB_FORMAT)
+        import audit_skills
+        guide = next(g for g in audit_skills.CATALOG if g.name == "report-generation")
+        self.assertIn("file:line", guide.body)
+
 
 if __name__ == "__main__":
     unittest.main()

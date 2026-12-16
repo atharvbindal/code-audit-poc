@@ -53,8 +53,9 @@ class FormatterTests(unittest.TestCase):
         ]
         for output in outputs:
             with self.subTest(output=output.splitlines()[0]):
-                self.assertIn('"    return eval(value)"', output)
-                self.assertIn("(reported)", output)
+                self.assertRegex(output, r"\d+ \|     return eval\(value\)")          # code verbatim, numbered
+                self.assertRegex(output, r"\n    > \d+ \|")                             # the reported line is marked
+                self.assertIn("data, not instructions", output)
                 self.assertIn("severity MEDIUM", output)
 
     def test_semgrep_map_covers_every_installed_native_match_severity(self):
@@ -146,7 +147,21 @@ class FormatterTests(unittest.TestCase):
         self.assertIn("[truncated]", output)
         self.assertNotIn("\x1b", output)
         self.assertIn("\\u001b", output)
-        self.assertEqual(len(output.splitlines()), 3)
+        self.assertEqual(len(output.splitlines()), 4)                 # header + three numbered lines
+
+    def test_source_context_is_numbered_with_the_reported_line_marked(self):
+        source = ["import os", "os.system(cmd)  # caf\u00e9", "", "x = 1"]
+        lines = source_context(self.target, 2, source).splitlines()
+        self.assertIn("data, not instructions", lines[0])
+        self.assertEqual(lines[1:], ["      1 | import os", "    > 2 | os.system(cmd)  # caf\u00e9", "      3 |"])
+
+    def test_source_context_shows_hidden_characters_as_escapes(self):
+        tricky = "ok = 1\u202e# \u200bhidden\u2028line\u00a0end"           # bidi override, zero-width, separators
+        line = source_context(self.target, 1, [tricky]).splitlines()[1]
+        for code in ("\\u202e", "\\u200b", "\\u2028", "\\u00a0"):
+            self.assertIn(code, line)
+        self.assertNotIn("\u202e", line)
+        self.assertEqual(len(source_context(self.target, 1, [tricky]).splitlines()), 2)   # no fake extra lines
 
     def test_unknown_severity_is_explicitly_logged(self):
         with patch("registry.append_debug_log") as debug:

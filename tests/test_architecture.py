@@ -31,6 +31,27 @@ class ArchitectureTests(unittest.TestCase):
             self.assertTrue(node["title"] and node["summary"] and node["details"] and node["files"], node["id"])
             self.assertIn(node["status"]["state"], {"ok", "missing", "info"})
 
+    def test_skills_are_shown_grouped_from_the_bundled_catalog(self):
+        import audit_skills
+
+        skills = nodes(build())["skills"]
+        self.assertEqual(skills["status"], {"state": "ok", "text": f"{len(audit_skills.CATALOG)} guides loaded"})
+        listed = [item.split(":")[0] for child in skills["children"] for item in child["items"]]
+        self.assertEqual(sorted(listed), sorted(g.name for g in audit_skills.CATALOG))      # every guide, once
+        self.assertEqual([c["title"].split(" (")[0] for c in skills["children"]],
+                         ["Automatically included", "File-type triggered", "Model-selected: Static scanners",
+                          "Model-selected: REA", "Model-selected: Shared workflows"])
+        self.assertEqual([item.split(":")[0] for item in skills["children"][0]["items"]], list(audit_skills.AUTOMATIC))
+        self.assertTrue(any("$name" in line for line in skills["details"]))
+
+    def test_an_invalid_guide_is_reported_as_skipped(self):
+        import audit_skills
+
+        with patch.object(audit_skills, "CATALOG", audit_skills.CATALOG[1:]):
+            status = nodes(build())["skills"]["status"]
+        self.assertEqual(status["state"], "missing")
+        self.assertIn("1 skipped", status["text"])
+
     def test_every_file_it_names_exists(self):
         for node in nodes(build()).values():
             for reference in node["files"]:

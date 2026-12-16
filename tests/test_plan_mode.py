@@ -167,7 +167,7 @@ class PlanModeTests(unittest.TestCase):
                         found.append((kind, json.loads(line[5:])))
             return found
 
-        events = turn({"message": "find injection bugs", "target_id": target["id"], "backend": "static", "plan": "draft"})
+        events = turn({"message": "$python-analysis Review this source with Semgrep", "target_id": target["id"], "backend": "static", "plan": "draft"})
         kinds = [k for k, _ in events]
         self.assertIn("plan", kinds, events)
         self.assertNotIn("tool_call", kinds)
@@ -178,6 +178,8 @@ class PlanModeTests(unittest.TestCase):
 
         names, kwargs = model.bound[0]
         self.assertEqual(kwargs.get("tool_choice"), "none")       # the model sees the real tools ...
+        self.assertIn("Optional guidance (python-analysis)", model.seen[0][0].content)
+        self.assertNotIn("load_skill", names)
         self.assertTrue(any(name.startswith("run_") for name in names))
         self.assertIn("Plan mode", model.seen[0][0].content)      # ... and the plan instructions
 
@@ -196,6 +198,7 @@ class PlanModeTests(unittest.TestCase):
         revised = turn({"message": "skip ruff", "conversation_id": conversation_id, "plan": "revise", "plan_id": plan_id,
                         "plan_text": "1. run_semgrep\n2. run_ruff"})
         self.assertIn("plan", [k for k, _ in revised], revised)
+        self.assertNotIn("Optional guidance", model.seen[-1][0].content)
         self.assertEqual(dict(revised)["user"]["text"], "skip ruff")             # the user's words are shown ...
         sent = history[-2].content                                               # ... the server's wording is sent
         self.assertTrue(sent.startswith("Revise the plan.") and "What to change: skip ruff" in sent and "2. run_ruff" in sent)

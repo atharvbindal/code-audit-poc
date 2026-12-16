@@ -12,6 +12,8 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage
 
+from audit_skills import HELPERS
+
 
 def unwrap(exc: BaseException) -> BaseException:
     """The first underlying exception inside (nested) exception groups."""
@@ -36,11 +38,17 @@ def complete_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
     return kept
 
 
+def work_results(messages: list[BaseMessage]):
+    """Keep helper exchanges in model history without counting them as analysis."""
+    return (m for m in messages if m.type == "tool" and m.name not in HELPERS)
+
+
 def summarize_work(messages: list[BaseMessage]) -> dict[str, Any]:
-    calls = [call for m in messages if m.type == "ai" for call in (getattr(m, "tool_calls", None) or [])]
+    calls = [call for m in messages if m.type == "ai" for call in (getattr(m, "tool_calls", None) or [])
+             if call.get("name") not in HELPERS]
     tools = [call.get("name") for call in calls]
     return {"tool_calls": len(calls), "tools": sorted(set(tools)),
-            "results": sum(1 for m in messages if m.type == "tool")}
+            "results": sum(1 for _ in work_results(messages))}
 
 
 def handoff(messages: list[BaseMessage], reason: str) -> tuple[list[BaseMessage], dict[str, Any]]:
@@ -50,7 +58,7 @@ def handoff(messages: list[BaseMessage], reason: str) -> tuple[list[BaseMessage]
     note = (
         f"[Context handoff] The previous turn stopped before a final answer: {reason} "
         f"Review the {work['results']} completed tool result(s) above. Successful inspections can support findings. "
-        "Failed or rejected calls describe limitations. Do not repeat those calls with the same arguments. "
+        "Failed or rejected calls are not findings. Do not repeat those calls with the same arguments. "
         "Results from earlier turns cannot be read with rea_read_result again (each turn starts a new REA session), "
         "but the binary can be reopened and any call re-run if more detail is needed. "
         "When the user asks to continue, build on these results and finish the analysis."

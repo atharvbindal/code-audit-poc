@@ -21,6 +21,25 @@ class CatalogTests(unittest.TestCase):
         for tool in catalog["tools"]:
             self.assertTrue(tool["title"] and tool["purpose"] and tool["examples"], tool["name"])
 
+    def test_catalog_lists_every_skill_for_the_panel(self):
+        import audit_skills
+
+        skills = tool_catalog.build_catalog()["skills"]
+        self.assertEqual(sorted(s["name"] for s in skills), sorted(g.name for g in audit_skills.CATALOG))
+        categories = [s["category"] for s in skills]
+        self.assertEqual(categories, sorted(categories, key=audit_skills.CATEGORIES.index))     # contiguous, in order
+        named = lambda category: [s["name"] for s in skills if s["category"] == category]
+        self.assertEqual(named(audit_skills.AUTOMATICALLY), list(audit_skills.AUTOMATIC))
+        self.assertEqual(sorted(named(audit_skills.FILE_TYPE)), sorted(audit_skills.FILE_GUIDES))
+        self.assertEqual(len(named(audit_skills.MODEL_SELECTED)),
+                         len(skills) - len(audit_skills.AUTOMATIC) - len(audit_skills.FILE_GUIDES))
+        groups = [s["group"] for s in skills if s["category"] == audit_skills.MODEL_SELECTED]
+        self.assertEqual(groups, sorted(groups, key=["Static scanners", "REA", "Shared workflows"].index))
+        for skill in skills:
+            self.assertTrue(skill["description"] and skill["backends"], skill)
+            self.assertIn(skill["group"], {"Static scanners", "REA", "Shared workflows"})
+            self.assertNotIn("body", skill)                       # the panel shows summaries, not guide text
+
     def test_options_come_from_the_model_facing_schema(self):
         semgrep = next(t for t in tool_catalog.build_catalog()["tools"] if t["name"] == "run_semgrep")
         options = {option["name"]: option for option in semgrep["options"]}

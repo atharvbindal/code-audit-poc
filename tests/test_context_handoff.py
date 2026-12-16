@@ -5,7 +5,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from langchain.agents import create_agent
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -72,8 +71,7 @@ class WebHandoffTests(unittest.TestCase):
         patches = [
             patch.object(model_config, "CONFIG_PATH", Path(directory.name) / "openai_config.txt"),
             patch.object(agent, "STATIC_TOOL_ROUNDS", 2),
-            patch.object(agent, "build_agent_executor",
-                         lambda cfg, specs, prompt, extra=(): create_agent(model=model, tools=[s.tool for s in specs] + list(extra), system_prompt=prompt)),
+            patch.object(agent, "build_chat_model", return_value=model),
         ]
         for item in patches:
             item.start()

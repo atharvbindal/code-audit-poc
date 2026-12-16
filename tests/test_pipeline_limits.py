@@ -22,7 +22,7 @@ class PartialStreamingTests(unittest.IsolatedAsyncioTestCase):
         @tool
         def inspect_fixture() -> str:
             """Return literal fixture evidence."""
-            return 'line 3 | rule fixture | severity MEDIUM | observed\n  source line 3 (reported): "    eval(value)"'
+            return 'line 3 | rule fixture | severity MEDIUM | observed\n    > 3 |     eval(value)'
 
         model = ScriptedModel(replies=[
             AIMessage(content="", tool_calls=[{"name": "inspect_fixture", "args": {}, "id": "first"}]),
@@ -39,7 +39,7 @@ class PartialStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(context)
         report = agent.partial_report(result)
         self.assertIn("Completed tool outputs (verbatim)", report)
-        self.assertIn('"    eval(value)"', report)
+        self.assertIn("|     eval(value)", report)
 
     async def test_later_model_failure_preserves_evidence_and_closes_rea(self):
         state = {"closed": False}
@@ -115,7 +115,8 @@ class PartialStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(event == "token" for event, _ in events))
         self.assertIn("no inspection evidence", conversation.history[-1].content)
         self.assertNotIn("Unverified claim", str(events))
-        self.assertEqual([entry["name"] for entry in conversation.last_prompt["tools"]], [rea_inspect_fixture.name])
+        self.assertEqual([entry["name"] for entry in conversation.last_prompt["tools"]],
+                         [rea_inspect_fixture.name, "list_skills", "load_skill"])
 
 
 class CliReportTests(unittest.TestCase):
@@ -136,7 +137,7 @@ class CliReportTests(unittest.TestCase):
             target = Path(directory) / "example.py"
             target.write_text("eval(value)\n", encoding="utf-8")
             report_file = Path(directory) / "report.txt"
-            result = {"incomplete": True, "error": "Tool-round limit reached.", "messages": [ToolMessage(content='  source line 1: "    eval(value)"', name="run_ruff", tool_call_id="id")]}
+            result = {"incomplete": True, "error": "Tool-round limit reached.", "messages": [ToolMessage(content='    > 1 |     eval(value)', name="run_ruff", tool_call_id="id")]}
 
             async def stream(cfg, specs, prompt, user_prompt, invoke_config, backend):
                 self.assertEqual(invoke_config["recursion_limit"], 11)
@@ -147,7 +148,7 @@ class CliReportTests(unittest.TestCase):
                 self.assertEqual(agent.main(), 1)
             saved = report_file.read_text(encoding="utf-8")
             self.assertIn("Analysis incomplete", saved)
-            self.assertIn('"    eval(value)"', saved)
+            self.assertIn("|     eval(value)", saved)
 
     def test_missing_local_config_is_rejected_before_model_loading(self):
         with tempfile.TemporaryDirectory() as directory:

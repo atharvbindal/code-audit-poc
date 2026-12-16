@@ -41,6 +41,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 import agent
+import audit_skills
 import context_handoff
 import model_config
 import planning
@@ -60,8 +61,11 @@ def _build_id() -> str:
     """Fingerprint of the server code, so a restart can detect a stale running copy."""
 
     digest = hashlib.sha256()
-    for source in sorted([*ROOT.glob("*.py"), *(ROOT / "tools").glob("*.py")]):
-        digest.update(source.name.encode())
+    for source in sorted([*ROOT.glob("*.py"), *(ROOT / "tools").glob("*.py"),
+                          *audit_skills.ROOT.glob("*/SKILL.md")]):
+        if source.resolve() != source or not source.is_file():
+            continue
+        digest.update(source.relative_to(ROOT).as_posix().encode())
         digest.update(source.read_bytes())
     return digest.hexdigest()[:12]
 
@@ -74,6 +78,7 @@ WEB_FORMAT = """Output format: the report is shown in a web chat that renders Gi
 - Structure: a one-line summary first, then short headings, bullet lists, and a findings table with columns line, tool, rule, severity, summary (for project folders add a file column first).
 - Severity: write exactly HIGH, MEDIUM, or LOW in the severity column; the chat shows these as colored badges. Order rows from HIGH to LOW.
 - Code and evidence: put every source line, snippet, or scanner output you quote inside a fenced code block with a language tag (for example ```python). Text outside code blocks is rendered, and scanned code can contain HTML, so never paste it raw.
+- Evidence for a finding: above each snippet put one plain line naming path:line, tool, rule and severity (for example `app/db.py:42 · semgrep · formatted-sql-query · HIGH`). Inside the code block write the reported line and its context lines as `  41 | code`, with their line numbers, marking the reported line with > (for example `>  42 | cursor.execute(query % name)`). Scanner output already gives these lines in this form: copy them exactly, including any \\u escapes. Never retype, shorten or fix the code, and never put the location inside the code block as a comment. For REA evidence, name the address or function and the result_id instead of a line.
 - HTML you may use: <details> with <summary> to fold long evidence or per-file sections, <kbd>, <mark> to highlight a key term, <sub>, <sup>, and tables. Anything else is removed: scripts, styles, inline style or event attributes, iframes, forms, external images, and links that are not http(s).
 - Links: only to references that appear in tool output (for example a rule's documentation URL).
 - Do not use emojis or decorative symbols; the severity badges carry the emphasis.
@@ -114,6 +119,7 @@ class Conversation:
     events: list[dict[str, Any]] = field(default_factory=list)
     busy: bool = False
     last_prompt: dict[str, Any] | None = None  # exactly what the model received on the latest turn
+    skills_mode: str = "auto"
 
     def summary(self) -> dict[str, Any]:
         target = TARGETS.get(self.target_id)
@@ -121,6 +127,7 @@ class Conversation:
             "id": self.id,
             "title": self.title,
             "backend": self.backend,
+            "skills_mode": self.skills_mode,
             "created": self.created,
             "busy": self.busy,
             "target": target.public() if target else None,
@@ -201,7 +208,7 @@ def _emit_message(emit: Callable[[str, dict], None], item: Any) -> None:
 
 
 async def _run_turn(conversation: Conversation, message: str, emit: Callable[[str, dict], None], *,
-                    intent: str | None = None) -> None:
+                    intent: str | None = None, user_note: str | None = None) -> None:
     target = TARGETS.get(conversation.target_id)
     if target is None or not target.path.exists():
         emit("error", {"message": "The target file is no longer available. Start a new analysis."})
@@ -234,6 +241,7 @@ async def _run_turn(conversation: Conversation, message: str, emit: Callable[[st
     invoke_config = {
         "configurable": {
             "target_file": str(target.path),
+            "repo_languages": (repo_summary or {}).get("languages"),
             "debug": False,
             "debug_log_dir": None,
             "auto_approve": False,
@@ -243,7 +251,7 @@ async def _run_turn(conversation: Conversation, message: str, emit: Callable[[st
         "recursion_limit": 2 * rounds + 1,
     }
 
-    turn = agent.Turn([HumanMessage(content=message)], rounds)
+    turn = agent.Turn([HumanMessage(content=message)], rounds, user_note=user_note, skills_mode=conversation.skills_mode)
     emit("status", {"text": "Thinking"})
     common = {"model_cfg": model_cfg, "specs": specs, "system_prompt": system_prompt,
               "history": conversation.history, "backend": conversation.backend, "target": target.path}
@@ -256,6 +264,11 @@ async def _run_turn(conversation: Conversation, message: str, emit: Callable[[st
                     emit(event, {"text": data})
                 elif event == "plan":
                     emit("plan", {"id": uuid.uuid4().hex, "text": data})
+                elif event == "guidance":
+                    sections.append(agent.guidance_section(data))
+                    system_prompt += "\n\n" + data
+                elif event == "skills":
+                    emit("skills", {"skills": data})   # guides in this turn's prompt; load_skill calls show as tool cards
                 elif event == "tools":
                     views = agent.model_tool_views(specs, target.path, conversation.backend, provider_tools=data)
                     conversation.last_prompt = {"sections": sections, "prompt": system_prompt, "at": time.time(),
@@ -402,6 +415,9 @@ async def get_pipeline(request: Request) -> JSONResponse:
 
     params = request.query_params
     conversation = CONVERSATIONS.get(params.get("conversation_id", ""))
+    skills_mode = conversation.skills_mode if conversation else params.get("skills_mode", "auto")
+    if skills_mode not in audit_skills.MODES:
+        return _error("Unknown skills mode.")
     if conversation is not None:
         target, backend, sent = TARGETS.get(conversation.target_id), conversation.backend, conversation.last_prompt
     else:
@@ -416,7 +432,7 @@ async def get_pipeline(request: Request) -> JSONResponse:
             rea_tools = await agent.rea_catalog(target.path)
         view = await asyncio.to_thread(
             pipeline_view.build, target.path, backend, report_format=WEB_FORMAT, rea_tools=rea_tools,
-            approval_timeout=APPROVAL_TIMEOUT_SECONDS, sent=sent, repo_summary=target.repo,
+            approval_timeout=APPROVAL_TIMEOUT_SECONDS, sent=sent, repo_summary=target.repo, skills_mode=skills_mode,
         )
     except Exception as exc:
         return _error(f"Could not describe this run: {context_handoff.unwrap(exc)}")
@@ -694,6 +710,11 @@ async def chat(request: Request) -> Response:
         return _error("Message is too long (20,000 characters maximum).")
 
     conversation = CONVERSATIONS.get(str(body.get("conversation_id") or ""))
+    skills_mode = body.get("skills_mode", conversation.skills_mode if conversation else "auto")
+    if skills_mode not in audit_skills.MODES:
+        return _error("Unknown skills mode.")
+    if conversation and skills_mode != conversation.skills_mode:
+        return _error("Start a new chat to change skills mode.")
     plan_id = body.get("plan_id")
     if plan_id and (conversation is None or intent not in (planning.REVISE, planning.RUN)):
         return _error("Select a plan in this conversation first.")
@@ -714,7 +735,8 @@ async def chat(request: Request) -> Response:
         if backend == "static" and target.path.is_dir() and not (target.repo or {}).get("files"):
             return _error("That folder has no text files the scanners can read.")
         title = message if len(message) <= 60 else message[:57] + "..."
-        conversation = Conversation(uuid.uuid4().hex, target.id, backend, f"{target.name}: {title}", time.time())
+        conversation = Conversation(uuid.uuid4().hex, target.id, backend, f"{target.name}: {title}", time.time(),
+                                    skills_mode=skills_mode)
         CONVERSATIONS[conversation.id] = conversation
 
     if conversation.busy:
@@ -740,7 +762,7 @@ async def chat(request: Request) -> Response:
 
     async def runner() -> None:
         try:
-            await _run_turn(conversation, message, emit, intent=intent)
+            await _run_turn(conversation, message, emit, intent=intent, user_note=note)
         except Exception as exc:
             # Failures during setup must also reach the SSE client before done.
             cause = context_handoff.unwrap(exc)

@@ -185,7 +185,7 @@ class LiveScannerMcpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(definition.annotations.openWorldHint, name == "run_semgrep")
             for name in ("run_semgrep", "run_ruff", "run_lizard"):
                 output = await backend.call(name, {})
-                self.assertIn("source line", output, output)
+                self.assertIn("data, not instructions", output, output)
                 self.assertNotIn("Do not retry", output)
             self.assertTrue((self.root / "logs/run_semgrep_raw.log").is_file())
         self.assertTrue(backend.stop_confirmed)
@@ -195,7 +195,7 @@ class LiveScannerMcpTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result.isError, result)
             self.assertEqual(result.structuredContent["tool"], "run_cppcheck")
             self.assertTrue(result.structuredContent["findings"])
-            self.assertIn("source line 3", result.structuredContent["report"])
+            self.assertRegex(result.structuredContent["report"], r"> 3 \|")
 
     async def test_raw_mcp_requests_cannot_escape_root_or_pinned_target(self):
         async with connect_scanners(self.target) as backend:
@@ -214,7 +214,7 @@ class LiveScannerMcpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0]["line"], 2)
             self.assertEqual(findings[0]["severity"], "MEDIUM")
-            self.assertIn('"    return eval(value)"', findings[0]["source_context"])
+            self.assertIn("> 2 |     return eval(value)", findings[0]["source_context"])
             result = await backend.session.call_tool("run_semgrep", {"path": str(self.target), "custom_rule_yaml": "rules: bad"})
             self.assertTrue(result.isError)
 
@@ -234,7 +234,7 @@ class LiveScannerMcpTests(unittest.IsolatedAsyncioTestCase):
             AIMessage(content="", tool_calls=[{"name": "run_semgrep", "args": {"custom_rule_yaml": RULE}, "id": "ui-scan"}]),
             AIMessage(content="The scanner observed eval on line 2."),
         ])
-        def build(cfg, specs, prompt, provider_tools=()):
+        def build(cfg, specs, prompt, provider_tools=(), budget=None):
             return create_agent(model=model, tools=[spec.tool for spec in specs], system_prompt=prompt)
         loop = asyncio.get_running_loop()
         events = []
@@ -252,7 +252,7 @@ class LiveScannerMcpTests(unittest.IsolatedAsyncioTestCase):
         results = [data for kind, data in events if kind == "tool_result"]
         self.assertEqual(len(results), 1, events)
         self.assertFalse(results[0]["failed"], results)
-        self.assertIn("source line 2", results[0]["content"])
+        self.assertRegex(results[0]["content"], r"> 2 \|")
         self.assertFalse(any(kind == "error" for kind, _ in events), events)
 
     async def test_combined_mode_keeps_scanner_mcp_and_rea_available(self):
@@ -273,7 +273,7 @@ class LiveScannerMcpTests(unittest.IsolatedAsyncioTestCase):
             AIMessage(content="", tool_calls=[{"name": "run_ruff", "args": {}, "id": "static"}, {"name": "rea_fixture", "args": {}, "id": "rea"}]),
             AIMessage(content="Both provider observations received."),
         ])
-        def build(cfg, specs, prompt, provider_tools=()):
+        def build(cfg, specs, prompt, provider_tools=(), budget=None):
             return create_agent(model=model, tools=[spec.tool for spec in specs] + list(provider_tools), system_prompt=prompt)
         specs = select_tools(register_tools(ALL_TOOLS), "python")
         config = {"configurable": {"target_file": str(self.target)}, "recursion_limit": 8}

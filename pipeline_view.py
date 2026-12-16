@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import agent
+import audit_skills
 import model_config
 import rea_engines
 from scanner_core import SCANNERS
@@ -41,7 +42,8 @@ def _not_offered(target: Path, backend: str, specs, repo_summary) -> list[str]:
 
 
 def build(target: Path, backend: str, *, report_format: str, approval_timeout: int,
-          sent: dict[str, Any] | None = None, repo_summary: dict | None = None, rea_tools=None) -> dict[str, Any]:
+          sent: dict[str, Any] | None = None, repo_summary: dict | None = None, rea_tools=None,
+          skills_mode: str = "auto") -> dict[str, Any]:
     max_tool_rounds = agent.tool_round_budget(None, backend)
     specs, summary = agent.scanner_specs_for(target, backend)
     repo_summary = summary if summary is not None else repo_summary
@@ -49,7 +51,13 @@ def build(target: Path, backend: str, *, report_format: str, approval_timeout: i
         prompt, sections, tools, mode = sent["prompt"], sent["sections"], sent["tools"], "sent"
     else:
         prompt, sections = agent.build_system_prompt(target, backend, specs, repo_summary, report_format=report_format)
-        tools, mode = agent.model_tool_views(specs, target, backend, rea_tools=rea_tools), "preview"
+        available = agent.preview_tools(specs, target, backend, rea_tools=rea_tools)
+        guides, guidance, _ = audit_skills.choose(
+            backend, available, analysis=True, languages=(repo_summary or {}).get("languages"), mode=skills_mode)
+        if guidance:
+            sections.append(agent.guidance_section(guidance))
+            prompt += "\n\n" + guidance
+        tools, mode = agent.tool_views(available + audit_skills.helpers(guides)), "preview"
     chars, tokens = len(prompt), (len(prompt) + 3) // 4
     model = _model()
     is_repo = target.is_dir()
@@ -87,7 +95,7 @@ def build(target: Path, backend: str, *, report_format: str, approval_timeout: i
 
     def view(rounds):
         return {"mode": mode, "target": {"name": target.name, "is_dir": is_repo}, "backend": backend, "model": model,
-                "stages": stages, "sections": sections, "prompt": prompt, "tools": tools,
+                "skills_mode": skills_mode, "stages": stages, "sections": sections, "prompt": prompt, "tools": tools,
                 "stats": {"characters": chars, "tokens": tokens, "max_tool_rounds": rounds}}
 
     if sent and sent.get("planning"):
@@ -104,7 +112,9 @@ def build(target: Path, backend: str, *, report_format: str, approval_timeout: i
     stage("loop", "Agent loop (LangGraph ReAct)", f"up to {max_tool_rounds} tool rounds",
           ["The model reads the prompt and conversation, then either answers or requests tool calls.",
            "Tool results are added to the conversation and the model is called again.",
-           f"After {max_tool_rounds} rounds the run stops and the tool output collected so far is shown."], "model")
+           "Skills are off for this chat." if skills_mode == "off" else
+           "Skill lookups use a separate budget. Mixed rounds count against both limits.",
+           f"After {max_tool_rounds} analysis rounds the model can still answer using the results it collected."], "model")
 
     stage("guard", "Guard (registry.guard)", "validation, approval, error containment",
           ["Validates custom Semgrep YAML before anything runs.",

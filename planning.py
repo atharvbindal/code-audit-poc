@@ -11,9 +11,10 @@ import openai
 from langchain_core.messages import AIMessage, SystemMessage
 
 import agent
+import audit_skills
 import context_handoff
 
-INSTRUCTIONS = """Plan mode (trial): do not call any tool in this reply. Write a short numbered plan for reaching the user's objective with the tools you have. For each step give the tool name, the arguments you would pass, and what you expect to learn from it. Add a short line on what you would do if a step fails or finds nothing. Keep it to at most 12 steps, then ask the user to run the plan or tell you what to change."""
+INSTRUCTIONS = """Plan mode (beta): do not call any tool in this reply. Write a short numbered plan for reaching the user's objective with the tools you have. For each step give the tool name, the arguments you would pass, and what you expect to learn from it. Add a short line on what you would do if a step fails or finds nothing. Keep it to at most 12 steps, then ask the user to run the plan or tell you what to change."""
 
 DRAFT, REVISE, RUN = "draft", "revise", "run"
 INTENTS = (DRAFT, REVISE, RUN)
@@ -73,7 +74,8 @@ async def plan_turn(turn: agent.Turn, *, model_cfg, specs, system_prompt, histor
         tools = agent.preview_tools(specs, target, backend, rea_tools=rea_tools)
         llm = agent.build_chat_model(model_cfg)
         yield "status", "Drafting a plan"
-        instructions = INSTRUCTIONS
+        _, guidance = audit_skills.select(backend, tools, turn.goal, mode=turn.skills_mode)
+        instructions = "\n\n".join(filter(None, (guidance, INSTRUCTIONS)))
         messages = [*history, turn.messages[0]]
         yield "plan_request", (instructions, tools)
         try:

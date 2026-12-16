@@ -3,12 +3,27 @@ import unittest
 from pathlib import Path
 
 import agent
+import audit_skills
 import web_app
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class PromptBuilderTests(unittest.TestCase):
+    def test_report_prompts_omit_speculative_limitations(self):
+        target = ROOT / "semgrep_test_eval.py"
+        for backend in ("static", "rea", "combined"):
+            specs, _ = agent.scanner_specs_for(target, backend)
+            tools = agent.preview_tools(specs, target, backend)
+            _, guidance = audit_skills.select(backend, tools, "$tool-error-recovery", analysis=True)
+            for output in (agent.CLI_FORMAT, web_app.WEB_FORMAT):
+                with self.subTest(backend=backend, output=output[:30]):
+                    prompt, _ = agent.build_system_prompt(target, backend, specs, report_format=output)
+                    self.assertIn("Omit the Limitations section", prompt)
+                    self.assertIn("Omit the Limitations section", guidance)
+                    self.assertIn("Never describe a failed scan as clean", prompt)
+                    self.assertNotRegex(prompt + guidance, r"(?i)(report|preserve) the limitation|evidence and limitations")
+
     def test_sections_join_to_the_exact_prompt(self):
         target = ROOT / "semgrep_test_eval.py"
         for backend in ("static", "combined"):

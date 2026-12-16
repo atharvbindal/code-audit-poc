@@ -209,6 +209,10 @@
     }
   }
 
+  function skillsMode() {
+    return state.conversation ? state.conversation.skills_mode || "auto" : ($("skillsOff").checked ? "off" : "auto");
+  }
+
   function setBackend(backend) {
     state.backend = backend;
     for (const button of $("backendPicker").querySelectorAll("button")) {
@@ -392,17 +396,24 @@
     return parts.join(", ");
   }
 
+  // Skill lookups (audit_skills.helpers) get their own label, so each guide the model reads is easy to spot.
+  const SKILL_TOOLS = { load_skill: "Skill", list_skills: "Skills listed" };
+
   function addToolCall(call) {
     const turn = state.turn;
     if (turn.segment) finishSegment("", false);
-    const card = el("div", "tool-card");
+    const skillTool = SKILL_TOOLS[call.name];
+    const card = el("div", "tool-card" + (skillTool ? " skill-card" : ""));
     const head = el("button", "tool-head");
     head.type = "button";
     const toolIcon = el("span", "tool-icon");
     toolIcon.append(icon(ICONS.tool));
     const stateNode = el("span", "tool-state");
     stateNode.append(el("span", "spinner"), "Running");
-    head.append(toolIcon, el("span", "tool-name", call.name || "tool"), el("span", "tool-args", argsSummary(call.args)), stateNode, (() => { const c = icon(ICONS.chevron); c.classList.add("chev"); return c; })());
+    const label = skillTool ? el("span", "tool-name", skillTool) : el("span", "tool-name", call.name || "tool");
+    const args = call.name === "load_skill" ? el("code", "skill-chip", "$" + ((call.args && call.args.name) || "?"))
+      : el("span", "tool-args", skillTool ? "" : argsSummary(call.args));
+    head.append(toolIcon, label, args, stateNode, (() => { const c = icon(ICONS.chevron); c.classList.add("chev"); return c; })());
     head.addEventListener("click", () => card.classList.toggle("open"));
     const body = el("div", "tool-body");
     if (call.args && call.args.custom_rule_yaml) {
@@ -426,11 +437,11 @@
         findings.push(current);
         continue;
       }
-      const s = line.match(/^\s+source line (\d+)( \(reported\))?: (.*?)( \[truncated\])?$/);
+      // finding_context.source_context: a header line, then "    > 12 | code" (> marks the reported line).
+      if (current && /^\s+source \(quoted from the file/.test(line)) continue;
+      const s = line.match(/^\s+(>)?\s*(\d+) \|(?: (.*?))?( \[truncated\])?$/);
       if (s && current) {
-        let code = s[3];
-        try { code = JSON.parse(s[3]); } catch (_) { /* keep raw */ }
-        current.source.push({ n: s[1], reported: Boolean(s[2]), code });
+        current.source.push({ n: s[2], reported: Boolean(s[1]), code: s[3] || "" });
         continue;
       }
       const u = line.match(/^\s+source unavailable: (.*)$/);
@@ -455,6 +466,11 @@
     if (result.failed) {
       entry.stateNode.append(icon(ICONS.warn), " Failed");
       entry.card.classList.add("open");
+    } else if (entry.name === "load_skill" && /^\[load_skill\] unavailable/.test(content)) {
+      entry.stateNode.className = "tool-state fail";
+      entry.stateNode.append(icon(ICONS.warn), " Not available");
+    } else if (SKILL_TOOLS[entry.name]) {
+      entry.stateNode.append(icon(ICONS.check), entry.name === "load_skill" ? " Loaded" : " Done");
     } else if (findings.length) {
       const counts = { HIGH: 0, MEDIUM: 0, LOW: 0 };
       findings.forEach((f) => counts[f.severity]++);
@@ -598,6 +614,19 @@
         state.turn.body.insertBefore(card, state.turn.status);
         break;
       }
+      case "skills": {
+        // Guides already in this turn's prompt (automatic review rules, or $name); load_skill calls appear as cards.
+        if (state.turn.segment) finishSegment("", false);
+        const strip = el("div", "skills-strip");
+        strip.append(el("span", "skills-strip-label", "Skills in the prompt:"));
+        for (const skill of data.skills || []) {
+          const chip = el("code", "skill-chip", "$" + skill.name);
+          chip.title = skill.how === "automatic" ? "Added automatically for analysis" : "You asked for it with $" + skill.name;
+          strip.append(chip, el("span", "skills-strip-how", skill.how === "automatic" ? "automatic" : "requested"));
+        }
+        state.turn.body.insertBefore(strip, state.turn.status);
+        break;
+      }
       case "plan":
         if (state.turn.segment) finishSegment("", false);
         state.turn.body.insertBefore(plans.card(data, state.conversationId), state.turn.status);
@@ -650,7 +679,7 @@
 
   /* ------------------------------------------------------------ streaming */
 
-  // plan: "draft" | "revise" | "run" (plan mode, trial) or null for a normal turn.
+  // plan: "draft" | "revise" | "run" (plan mode, beta) or null for a normal turn.
   async function send(text, { plan = plans.enabled() ? "draft" : null, planText = "", planId = null, shown = text } = {}) {
     text = text.trim();
     shown = shown.trim();
@@ -663,6 +692,7 @@
     startTurn();
     setStatus("Connecting");
     $("input").value = "";
+    if (skillDisplay) skillDisplay.close();
     autoGrow();
     stickToBottom = true;
     scrollToBottom(true);
@@ -678,6 +708,7 @@
     if (firstMessage) {
       payload.target_id = state.target.id;
       payload.backend = state.backend;
+      payload.skills_mode = skillsMode();
     } else {
       payload.conversation_id = state.conversationId;
     }
@@ -746,6 +777,7 @@
     chip.append(el("span", "file-icon", conv.target.is_dir ? "dir" : extOf(conv.target.name)), el("span", "tc-name", conv.target.name));
     if (conv.target.language) chip.append(el("span", "pill neutral", conv.target.language));
     chip.append(el("span", "pill", conv.backend === "static" ? "Static" : conv.backend === "rea" ? "REA" : "Combined"));
+    if (conv.skills_mode === "off") chip.append(el("span", "pill neutral", "Skills off"));
     chip.classList.remove("hidden");
   }
 
@@ -795,6 +827,7 @@
     state.conversationId = data.id;
     state.conversation = data;
     state.turn = null;
+    skillDisplay?.close();
     $("welcome").classList.add("hidden");
     $("messages").replaceChildren();
     $("contextMeter").classList.add("hidden");
@@ -821,6 +854,8 @@
     }
     state.conversationId = null;
     state.conversation = null;
+    $("skillsPicker").querySelector('[value="auto"]').checked = true;
+    skillDisplay?.close();
     state.turn = null;
     $("messages").replaceChildren();
     $("welcome").classList.remove("hidden");
@@ -1020,7 +1055,7 @@
 
   function promptsQuery() {
     if (state.conversationId) return "?conversation_id=" + encodeURIComponent(state.conversationId);
-    if (state.target) return "?target_id=" + encodeURIComponent(state.target.id) + "&backend=" + encodeURIComponent(state.backend);
+    if (state.target) return "?target_id=" + encodeURIComponent(state.target.id) + "&backend=" + encodeURIComponent(state.backend) + "&skills_mode=" + skillsMode();
     return null;
   }
 
@@ -1280,7 +1315,13 @@
         const item = el("details", "arch-child");
         const summary = el("summary");
         summary.append(el("span", "sdot " + child.status.state), el("span", "ch-title", child.title), el("span", "ch-status", child.status.text));
-        item.append(summary, el("p", "", child.detail));
+        item.append(summary);
+        if (child.detail) item.append(el("p", "", child.detail));
+        if (child.items) {
+          const items = el("ul", "arch-child-items");
+          for (const text of child.items) items.append(el("li", "", text));
+          item.append(items);
+        }
         children.append(item);
       }
       body.append(children);
@@ -1562,6 +1603,21 @@
     }
   }
 
+  // Skills are leading $name directives (audit_skills.select), so a chosen one goes in front of what is typed.
+  // directive is "$name" (include) or "-$name" (hide for this message); either replaces the other for that guide.
+  function useSkill(directive) {
+    const name = directive.replace(/^-?\$/, "");
+    const rest = $("input").value.split(/\s+/)
+      .filter((word) => word && word !== "$" + name && word !== "-$" + name).join(" ");
+    useExample(directive + " " + rest);
+  }
+
+  let skillDisplay = null;   // the $skill display above the message box (skill_display.js), set up with the composer
+
+  const skillsPanel = window.createSkillsPanel({
+    el, useSkill, backend: () => (state.conversation && state.conversation.backend) || state.backend,
+  });
+
   function toolCard(tool) {
     const card = el("article", "tool-entry" + (tool.applies === false || !tool.available ? " dim" : ""));
     const head = el("div", "tool-entry-head");
@@ -1654,6 +1710,8 @@
       }
       list.append(toolCard(tool));
     }
+    if (skillsMode() === "auto") list.append(...skillsPanel.render(data.skills));
+    else list.append(el("p", "tool-note", "Skills are off for this chat. Analysis tools remain available."));
   }
 
   function bindTools() {
@@ -1686,6 +1744,7 @@
       button.addEventListener("click", () => setBackend(button.dataset.backend));
     }
 
+    $("skillsPicker").addEventListener("change", () => skillDisplay?.close());
     const dropzone = $("dropzone");
     const fileInput = $("fileInput");
     dropzone.addEventListener("click", () => fileInput.click());
@@ -1711,6 +1770,12 @@
     renderPlanChip();
     const input = $("input");
     input.addEventListener("input", () => { autoGrow(); updateComposer(); });
+    skillDisplay = window.createSkillDisplay({
+      el, input, anchor: $("composer"),
+      enabled: () => skillsMode() === "auto",
+      loadSkills: async () => (await (await api("/api/tools" + currentTargetQuery())).json()).skills || [],
+      backend: () => (state.conversation && state.conversation.backend) || state.backend,
+    });
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();

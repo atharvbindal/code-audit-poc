@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import audit_skills
 import model_config
 from agent import REA_TOOL_ROUNDS, STATIC_TOOL_ROUNDS
 import rea_engines
@@ -42,6 +43,32 @@ def build(*, approval_timeout: int, rea_installed: bool) -> dict[str, Any]:
         return {"title": row["title"], "status": _status(row["state"] == "configured", row["detail"]),
                 "detail": f"Gives: {row['gives']}. {row['license']}."}
 
+    skills = audit_skills.describe()
+
+    def skill_children() -> list[dict[str, Any]]:
+        """One child per category; model-selected guides split by backend group."""
+        by = lambda category, group=None: [g for g in skills["skills"] if g["category"] == category
+                                           and (group is None or g["group"] == group)]
+        children = []
+        for guides, title, status, line in (
+                (by(audit_skills.AUTOMATICALLY), audit_skills.AUTOMATICALLY, "Whenever compatible",
+                 lambda g: f"{g['name']}: {g['automatic']}"),
+                (by(audit_skills.FILE_TYPE), audit_skills.FILE_TYPE, "From the detected file type; also on demand",
+                 lambda g: f"{g['name']}: {g['file_types']}")):
+            if guides:
+                children.append({"title": f"{title} ({len(guides)})", "status": _status(True, status),
+                                 "detail": "", "items": [line(g) for g in guides]})
+        for group, _ in audit_skills.GROUPS:
+            guides = by(audit_skills.MODEL_SELECTED, group)
+            if guides:
+                children.append({"title": f"{audit_skills.MODEL_SELECTED}: {group} ({len(guides)})",
+                                 "status": _status(True, "Loaded with load_skill when needed"),
+                                 "detail": "", "items": [f"{g['name']}: {g['description']}" for g in guides]})
+        return children
+
+    skill_status = (f"{len(skills['skills'])} guides loaded" if not skills["skipped"]
+                    else f"{len(skills['skills'])} loaded, {skills['skipped']} skipped as invalid (see the server log)")
+
     layers = [
         {"id": "ui", "title": "Your browser", "connector": "HTTP on 127.0.0.1 (localhost only) + Server-Sent Events stream", "nodes": [
             {"id": "chat", "kind": "ui", "title": "Chat UI", "subtitle": "Messages, tool cards, approvals, export",
@@ -51,11 +78,12 @@ def build(*, approval_timeout: int, rea_installed: bool) -> dict[str, Any]:
                          "Markdown and HTML in reports are sanitized: scripts, event handlers, remote images and javascript: links are removed.",
                          "HTML code blocks preview in a sandboxed frame with no scripts or network access."],
              "status": _status(True, "Running in this tab")},
-            {"id": "panels", "kind": "ui", "title": "Panels", "subtitle": "Available tools, Settings",
+            {"id": "panels", "kind": "ui", "title": "Panels", "subtitle": "Available tools, skills, Settings",
              "files": ["web/app.js", "tool_catalog.py", "model_config.py"],
              "summary": "Explain what the agent can run and let you configure the model and engines.",
              "details": ["Available tools: each tool's purpose, file types, options, install status and example prompts.",
-                         "Settings: any OpenAI-compatible model; REA engine paths and one-click installs."],
+                         "Settings: any OpenAI-compatible model; REA engine paths and one-click installs.",
+                         "Audit skills: the always-included review guides (with Hide for one turn) and the on-demand guides (with Use)."],
              "status": _status(None, "Open from the sidebar")},
         ]},
         {"id": "server", "title": "Local web server", "connector": "Python calls inside one process", "nodes": [
@@ -90,6 +118,20 @@ def build(*, approval_timeout: int, rea_installed: bool) -> dict[str, Any]:
                          "Detection only: the rules forbid writing fixes or claiming findings no tool reported.",
                          "Follow-up questions resend the whole conversation, so earlier tool output stays available."],
              "status": _status(None, f"Up to {STATIC_TOOL_ROUNDS} / {REA_TOOL_ROUNDS} rounds")},
+            {"id": "skills", "kind": "agent", "title": "Audit skills", "subtitle": "Automatic review and optional workflows",
+             "files": ["audit_skills.py", "audit_skills/ (one folder per guide, with SKILL.md)"],
+             "summary": "Auto adds matching guides and lets the model load more. Off skips guide selection and removes the two skill helpers while retaining analysis tools.",
+             "details": ["New chats default to Auto. Skills mode stays fixed for the chat, including plans and follow-ups.",
+                         "In Auto each turn offers only the guides that fit the backend and the tools actually offered (requires_any).",
+                         "File guides follow the source language or detected binary format. For folders, the largest source families take priority, including ties.",
+                         "Full analysis requests add guidance to consider complementary checks and review evidence. The model chooses which checks to run.",
+                         "Skill lookups have a separate allowance of one round per compatible guide plus one listing round. Mixed rounds use both budgets.",
+                         "Any skill can be included by hand: start a message with $name (or -$name to leave one out for that message).",
+                         "Plan drafts use only the guides named in that message.",
+                         "Guides give advice only: they cannot add tools, approve rules, change the target or loosen the REA read-only filter.",
+                         f"Bundled with the app and checked at startup (YAML header, matching folder name, body up to {skills['max_chars']:,} characters); restart after editing."],
+             "status": _status(not skills["skipped"] and bool(skills["skills"]), skill_status),
+             "children": skill_children()},
             {"id": "model", "kind": "external", "title": "Model API", "subtitle": "Any OpenAI-compatible endpoint",
              "files": ["model_config.py"],
              "summary": "The only component outside this PC (unless you use a local server such as Ollama).",

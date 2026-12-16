@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import audit_skills
 import rea_engines
 from registry import _schema_for
 from scanner_core import executable
@@ -194,4 +195,4 @@ def build_catalog(target: Any = None) -> dict[str, Any]:
         "applies_note": "needs the REA or Combined backend",
         "backends": ["rea", "combined"],
     })
-    return {"tools": tools}
+    return {"tools": tools, "skills": audit_skills.describe()["skills"]}

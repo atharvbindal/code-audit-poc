@@ -40,6 +40,12 @@ class ScriptedModel(BaseChatModel):
 
 
 class CliTests(unittest.TestCase):
+    def test_skills_default_and_flags(self):
+        for flags, expected in (([], "auto"), (["--skills", "auto"], "auto"),
+                                (["--skills", "off"], "off"), (["--no-skills"], "off")):
+            with patch.object(sys, "argv", ["agent.py", "--file", "a.py", *flags]):
+                self.assertEqual(agent.parse_arguments().skills, expected)
+
     def test_default_and_explicit_backends(self):
         for backend in (None, "static", "rea", "combined"):
             argv = ["agent.py", "--file", "example.py"]
@@ -67,6 +73,68 @@ class CliTests(unittest.TestCase):
 
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_skill_rounds_leave_one_full_analysis_round_and_final_answer(self):
+        calls = []
+
+        @tool
+        def inspect_fixture() -> str:
+            """Read a test value."""
+            calls.append("inspect")
+            return "fixture"
+
+        def ask(tool_name, key, **args):
+            return {"name": tool_name, "args": args, "id": key}
+
+        for exceed in (False, True):
+            calls.clear()
+            model = ScriptedModel(replies=[
+                AIMessage(content="", tool_calls=[ask("list_skills", "a")]),
+                AIMessage(content="", tool_calls=[ask("load_skill", "b", name="tool-selection")]),
+                AIMessage(content="", tool_calls=[ask("inspect_fixture", "c"),
+                                                   ask("load_skill", "d", name="coverage-assessment")]),
+                AIMessage(content="", tool_calls=[ask("inspect_fixture", "e")]) if exceed else AIMessage(content="Done"),
+            ])
+            config = {"configurable": {"target_file": str(Path(__file__))}, "recursion_limit": 3}
+            with patch.object(agent, "build_chat_model", return_value=model), redirect_stdout(io.StringIO()):
+                result, _ = await agent.stream_analysis(
+                    {}, [SimpleNamespace(tool=inspect_fixture)], "Test.", "Check.", config, "static")
+            self.assertEqual(calls, ["inspect"])
+            self.assertEqual(bool(result.get("incomplete")), exceed)
+            if exceed:
+                self.assertIn("Tool-round limit", result["error"])
+            else:
+                self.assertEqual(result["messages"][-1].content, "Done")
+
+    async def test_repeated_lookups_are_bounded(self):
+        guide = next(g for g in agent.audit_skills.CATALOG if g.name == "coverage-assessment")
+        model = ScriptedModel(replies=[
+            AIMessage(content="", tool_calls=[{"name": "list_skills", "args": {}, "id": str(i)}])
+            for i in range(3)
+        ])
+        config = {"configurable": {"target_file": str(Path(__file__))}, "recursion_limit": 3}
+        with patch.object(agent.audit_skills, "CATALOG", (guide,)), \
+             patch.object(agent, "build_chat_model", return_value=model), redirect_stdout(io.StringIO()):
+            with self.assertRaises(agent.SkillLimitError):
+                await agent.stream_analysis({}, [], "Test.", "Test.", config, "static")
+        self.assertEqual(model.position, 3)
+
+    async def test_skill_lookup_and_loading_in_a_real_agent_turn(self):
+        model = ScriptedModel(replies=[
+            AIMessage(content="", tool_calls=[{"name": "list_skills", "args": {}, "id": "index"}]),
+            AIMessage(content="", tool_calls=[{"name": "load_skill", "args": {"name": "coverage-assessment"}, "id": "guide"}]),
+            AIMessage(content="No inspection was requested."),
+        ])
+        config = {"configurable": {"target_file": str(Path(__file__))}, "recursion_limit": 10}
+        with patch.object(agent, "build_chat_model", return_value=model), \
+             patch.object(rea_backend, "connect_rea", side_effect=AssertionError("unexpected REA session")), \
+             redirect_stdout(io.StringIO()):
+            result, _ = await agent.stream_analysis(
+                {}, [], "Use guides only.", "What can you explain?", config, "static")
+        index, guide = [m for m in result["messages"] if m.type == "tool"]
+        self.assertIn("coverage-assessment", json.loads(index.content))
+        self.assertIn("Optional guidance (coverage-assessment)", guide.content)
+        self.assertEqual(result["messages"][-1].content, "No inspection was requested.")
+
     async def test_real_registered_scanners_run_in_async_static_mode(self):
         from registry import register_tools, select_tools, validate_registry
         from tools import ALL_TOOLS
@@ -81,7 +149,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
             AIMessage(content="Both scanner observations received."),
         ])
 
-        def build(cfg, selected, prompt, provider_tools=()):
+        def build(cfg, selected, prompt, provider_tools=(), budget=None):
             return create_agent(model=model, tools=[spec.tool for spec in selected], system_prompt=prompt)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -124,7 +192,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
             AIMessage(content="REA observed KERNEL32.dll; no vulnerability claim established."),
         ])
 
-        def build(cfg, specs, prompt, provider_tools=()):
+        def build(cfg, specs, prompt, provider_tools=(), budget=None):
             self.assertEqual(specs, [])
             return create_agent(model=model, tools=list(provider_tools), system_prompt=prompt)
 
@@ -201,7 +269,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
             AIMessage(content="Scanner reported no findings."),
         ])
 
-        def build(cfg, specs, prompt, provider_tools=()):
+        def build(cfg, specs, prompt, provider_tools=(), budget=None):
             self.assertEqual(provider_tools, [])
             return create_agent(model=model, tools=[spec.tool for spec in specs], system_prompt=prompt)
 
@@ -220,7 +288,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 state["closed"] = True
 
-        def build(cfg, specs, prompt, provider_tools=()):
+        def build(cfg, specs, prompt, provider_tools=(), budget=None):
             self.assertEqual(specs, ["scanner"])
             self.assertEqual(provider_tools, ["rea-tool"])
             raise RuntimeError("model failed")

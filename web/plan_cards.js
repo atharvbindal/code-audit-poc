@@ -11,7 +11,7 @@ window.createPlanCards = function ({ el, send }) {
     box.value = data.submitted_text ?? saved?.text ?? data.text;
     box.rows = Math.min(16, Math.max(4, box.value.split("\n").length + 1));
     box.setAttribute("aria-label", "Plan");
-    root.append(el("div", "plan-head", "Proposed plan (trial)"), box);
+    root.append(el("div", "plan-head", "Proposed plan (beta)"), box);
     if (data.submitted) {
       box.readOnly = true;
       edits.delete(data.id);
